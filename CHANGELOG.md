@@ -19,6 +19,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-10
+
+### Changed
+
+- **Toolchain `6.6.2` → `6.7.18`.** No source file changed. mishran has no external `[deps.X]`,
+  so the pin was the only manifest edit. Nothing in `src/`, `programs/` or `vendor/vani-core.cyr`
+  uses a word 6.7.x reserved (`trait`, `const`, `true`, `false`, `do`, `dyn` appear only in
+  comments). There is no `!` operator anywhere, so the 6.7.3 change that made a lone `!` a real
+  operator changes nothing. There are no structs, narrow typed pointers, `f32` values or
+  duplicate functions for the 6.6.16, 6.6.20, 6.7.6, 6.7.8 or 6.7.10 changes to reach.
+- **`lib/` re-vendored from the 6.7.18 stdlib.** The closure is 38 files, and every one is
+  byte-identical to the snapshot. The resolve now also writes a `cyrius.lock` (38 rows, the
+  `cyrius 6.7.18` trailer), which mishran did not have under 6.6.2. Commit it: CI's
+  `cyrius deps` writes the same file.
+- **`dist/mishran.cyr` and `dist/mishran.deps` regenerated.** The bundle now opens with the
+  compile-verified Requires block, so `include "dist/mishran.cyr"` compiles on its own. The
+  sidecar lists 7 leaves (`syscalls alloc string vani fmt net result`), down from 23. Since cyrius
+  6.6.18 it records only what compiling the bundle proves it needs: vani's transitive set (yukti,
+  sakshi, patra, freelist, chrono, fs, hashmap, process) now comes in through `lib/vani.cyr`'s own
+  Requires block. The test-only leaves (`assert`, `bench`) and the leaves the bundle's compile
+  does not name directly (`thread`, `fnptr`, `vec`, `str`, `io`, `args`) no longer reach
+  consumers. The verify reports no symbol
+  undefined on any of its six targets. The manifest comment above the `[lib]` section that
+  narrates the 14 → 23 sidecar history is left as written; the sidecar itself stays the
+  authority.
+
+### Verified (6.6.2 → 6.7.18)
+
+- The `[build].entry` smoke builds and prints its banner. With `CYRIUS_DCE=1` it builds too.
+  `cyrius vet` is clean, lint has 0 warnings and fmt shows no drift. `cyrius distlib --check`
+  passes after the regenerate.
+- Every `programs/*.cyr` builds for `--agnos`, all 14, before and after.
+- Host builds: 13 of 14, up from 12. `programs/mishclient.cyr` now builds for the host because
+  the 6.7.18 Linux stdlib defines `sys_sched_yield`; under 6.6.2 only agnos had it.
+  `programs/mishduplex.cyr` still does not build for the host. It calls the agnos-only
+  `sys_spawn_path`, which is expected for an agnos channel-band program.
+- The RUN suites `mixwidth_test`, `pumpleak_test` and `readbudget_test` pass, and so does
+  `smoke`. The host probes `gain_probe`, `resample_probe`, `serve_probe`, `shm_probe` and
+  `client_leak_probe` also pass, and each writes byte-identical output before and after the
+  move. `pump_probe`, `mishtone` and `mishrand` need audio hardware or run as daemons, so they
+  were built but not run.
+- No new compiler warning in any build.
+
 ## [0.5.7] - 2026-09-11
 
 ### Changed
