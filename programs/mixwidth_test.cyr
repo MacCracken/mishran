@@ -11,7 +11,7 @@ include "src/lib.cyr"
 
 enum MwCfg { MW_FRAMES = 64; MW_POISON = 31337; }
 
-fn mw_say(s) { syscall(1, 1, s, strlen(s)); return 0; }
+fn mw_say(s) { sys_write(1, s, strlen(s)); return 0; }
 
 fn main(): i64 {
     var fails = 0;
@@ -66,3 +66,6 @@ fn main(): i64 {
     mw_say("mishran mixwidth_test: FAIL\n");
     return 1;
 }
+
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

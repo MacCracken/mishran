@@ -1,0 +1,630 @@
+# tests/tcyr/server.tcyr — the server over real loopback, with clients that send their
+# messages in pieces, stop half way, or break the protocol. One process: the test is
+# every client, and polls the server between their writes.
+
+include "src/lib.cyr"
+include "lib/chrono.cyr"
+
+var the_router = 0;
+var the_server = 0;
+
+fn slot_at(i): i64 { return load64(the_server + 16) + i * MSH_SLOT_SZ; }
+
+# Poll `n` times with a moment between, enough for bytes already sent to be there.
+fn polls(n): i64 {
+    var i = 0;
+    while (i < n) { msh_server_poll(the_server); sleep_ms(1); i = i + 1; }
+    return 0;
+}
+
+# Put a frame of `argc` words after the header into `buf` and return its length.
+fn frame(buf, kind, argc, a, b): i64 {
+    store64(buf, kind);
+    store64(buf + 8, argc);
+    store64(buf + 16, a);
+    store64(buf + 24, b);
+    return 16 + argc * 8;
+}
+fn send_frame(fd, kind, argc, a, b): i64 {
+    var buf[64];
+    return msh_write_all(fd, &buf, frame(&buf, kind, argc, a, b));
+}
+
+# The kind of the next message on `fd`, its first word in `the_word`; -1 at the end.
+var the_word = 0;
+fn next_kind(fd): i64 {
+    var m[48];
+    var wire[48];
+    if (msh_read_msg_buf(fd, &m, &wire) < 0) { return 0 - 1; }
+    the_word = msh_msg_arg(&m, 0);
+    return msh_msg_kind(&m);
+}
+
+# Connect and register a stereo stream. Returns the client's fd.
+fn join(): i64 {
+    var fd = msh_connect();
+    send_frame(fd, MSH_HELLO, 2, 48000, 2);
+    polls(2);
+    assert_eq(next_kind(fd), MSH_WELCOME, "a client is welcomed");
+    return fd;
+}
+
+# Close `fd` and let the server see it.
+fn leave(fd): i64 { sock_close(fd); polls(2); return 0; }
+
+fn test_pieces(): i64 {
+    test_group("a message one byte at a time");
+    var fd = msh_connect();
+    var buf[64];
+    var n = frame(&buf, MSH_HELLO, 2, 44100, 1);
+    assert_eq(n, 32, "a HELLO is 32 bytes");
+    var i = 0;
+    while (i < n) {
+        assert_eq(msh_router_count(the_router), 0, "no stream before the last byte");
+        msh_write_all(fd, &buf + i, 1);
+        polls(1);
+        i = i + 1;
+    }
+    polls(1);
+    assert_eq(msh_router_count(the_router), 1, "one after it");
+    assert_eq(next_kind(fd), MSH_WELCOME, "and a WELCOME");
+    var st = load64(slot_at(0) + 8);
+    assert_eq(msh_stream_rate(st), 44100, "with the rate that was sent");
+    assert_eq(msh_stream_channels(st), 1, "and the channels");
+    leave(fd);
+    assert_eq(msh_router_count(the_router), 0, "it leaves");
+    return 0;
+}
+
+fn test_stall(): i64 {
+    test_group("a client that stops half way");
+    var buf[64];
+    frame(&buf, MSH_HELLO, 2, 48000, 2);
+    var slow = msh_connect();
+    msh_write_all(slow, &buf, 8);
+    polls(2);
+    var t0 = clock_now_ms();
+    var i = 0;
+    while (i < 100) { msh_server_poll(the_server); i = i + 1; }
+    # A server that waits for the missing half does so for about a second.
+    assert_lt(clock_now_ms() - t0, 500, "costs the others nothing");
+    var other = join();
+    assert_eq(msh_router_count(the_router), 1, "the next client gets its stream");
+    msh_write_all(slow, &buf + 8, 24);
+    polls(2);
+    assert_eq(next_kind(slow), MSH_WELCOME, "and so does the slow one, once it goes on");
+    assert_eq(msh_router_count(the_router), 2, "both are in");
+    leave(slow);
+    leave(other);
+    return 0;
+}
+
+fn fill16(buf, n, first): i64 {
+    var i = 0;
+    while (i < n) { store16(buf + i * 2, first + i); i = i + 1; }
+    return 0;
+}
+fn differ(buf, n, first): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < n) { if (load16(buf + i * 2) != first + i) { bad = bad + 1; } i = i + 1; }
+    return bad;
+}
+
+fn test_inline(): i64 {
+    test_group("samples on the socket");
+    var fd = join();
+    var st = load64(slot_at(0) + 8);
+    var pcm = alloc(8192);
+    var back = alloc(8192);
+    fill16(pcm, 4096, 1);
+
+    send_frame(fd, MSH_WRITE, 1, 4, 0);
+    msh_write_all(fd, pcm, 5);
+    polls(2);
+    assert_eq(msh_stream_avail(st), 0, "part of a block is not played");
+    msh_write_all(fd, pcm + 5, 11);
+    polls(2);
+    assert_eq(msh_stream_avail(st), 8, "the whole of it is");
+    msh_stream_read(st, back, 4);
+    assert_eq(differ(back, 8, 1), 0, "with the right samples");
+
+    # The largest block, and one with no room for it.
+    send_frame(fd, MSH_WRITE, 1, 2048, 0);
+    msh_write_all(fd, pcm, 8192);
+    polls(4);
+    assert_eq(msh_stream_avail(st), 4096, "2048 frames in one block");
+    msh_stream_read(st, back, 2048);
+    assert_eq(differ(back, 4096, 1), 0, "in order");
+
+    var full = alloc(16383 * 4);
+    msh_stream_write(st, full, 16383 - 3);
+    send_frame(fd, MSH_WRITE, 1, 4, 0);
+    msh_write_all(fd, pcm, 16);
+    send_frame(fd, MSH_GAIN, 1, 77, 0);
+    polls(3);
+    assert_eq(msh_stream_avail(st), 16380 * 2, "no room for four frames, so none go in");
+    assert_eq(msh_stream_gain(st), 256, "and the next message waits behind them");
+    msh_stream_read(st, back, 1);
+    polls(3);
+    assert_eq(msh_stream_avail(st), 16383 * 2, "one frame of room lets the block in");
+    assert_eq(msh_stream_gain(st), 77, "and then the message");
+    leave(fd);
+    return 0;
+}
+
+# Blocks over shared memory, small ones first: the server's copy buffer grows with them.
+fn test_shared(): i64 {
+    test_group("samples in a shared buffer");
+    var fd = join();
+    var st = load64(slot_at(0) + 8);
+    var pcm = alloc(8192);
+    var back = alloc(8192);
+    fill16(pcm, 4096, 1);
+    var id = msh_shm_create(8192);
+    msh_shm_write(id, pcm, 8192);
+    var held = fl_live_count();
+    var frames = 4;
+    while (frames <= 2048) {
+        send_frame(fd, MSH_WRITE_SHM, 2, frames, id);
+        polls(2);
+        assert_eq(next_kind(fd), MSH_ACK, "the block is acknowledged");
+        assert_eq(the_word, id, "by its buffer");
+        assert_eq(msh_stream_read(st, back, 2048), frames, "and all of it is there");
+        assert_eq(differ(back, frames * 2, 1), 0, "in order");
+        frames = frames * 8;
+    }
+    assert_eq(fl_live_count(), held + 1, "one copy buffer, however often it grew");
+
+    # A full ring: no answer until there is room.
+    var full = alloc(16383 * 4);
+    msh_stream_write(st, full, 16380);
+    send_frame(fd, MSH_WRITE_SHM, 2, 4, id);
+    polls(2);
+    assert_eq(fd_wait_ready(fd, 0, 0), 0, "a block that does not fit is not acknowledged");
+    assert_eq(msh_stream_avail(st), 16380 * 2, "nor taken");
+    msh_stream_read(st, back, 1);
+    polls(2);
+    assert_eq(next_kind(fd), MSH_ACK, "it is once there is room");
+    assert_eq(msh_stream_avail(st), 16383 * 2, "and then it is in");
+
+    send_frame(fd, MSH_WRITE_SHM, 2, 4, id + 1);
+    polls(2);
+    assert_eq(next_kind(fd), MSH_ERR, "a client has one buffer and no other");
+    assert_eq(msh_shm_read(id, back, 16), 0 - 1, "and it is freed for a client that did not say goodbye");
+    sock_close(fd);
+    return 0;
+}
+
+# The sockets an idle server waits for, and how many it says there are.
+var watched: i64[MSH_MAX_CLIENTS + 1];
+fn watching(n, what): i64 {
+    assert_eq(_msh_server_watch(the_server, &watched), n, what);
+    assert_eq(load64(&watched), msh_server_lfd(the_server), "the listener is always the first");
+    return 0;
+}
+
+# A socket that the server will not read from must not be waited for: with bytes on it,
+# such a wait ends at once, every time.
+fn test_watch(): i64 {
+    test_group("whom an idle server waits for");
+    watching(1, "nobody but the next client");
+    var a = msh_connect();
+    polls(2);
+    watching(2, "a client that has said nothing yet");
+    assert_eq(load64(&watched + 8), load64(slot_at(0)), "by its socket");
+    send_frame(a, MSH_HELLO, 2, 48000, 1);
+    polls(2);
+    assert_eq(next_kind(a), MSH_WELCOME, "it is a mono stream now");
+    var b = join();
+    watching(3, "two of them");
+
+    # Four mono frames are eight bytes, and the ring has no room for them.
+    var st = load64(slot_at(0) + 8);
+    var pcm = alloc(16383 * 2);
+    assert_eq(msh_stream_write(st, pcm, 16383), 16383, "a full ring");
+    send_frame(a, MSH_WRITE, 1, 4, 0);
+    polls(2);
+    watching(3, "one whose samples have to come");
+    msh_write_all(a, pcm, 7);
+    polls(2);
+    watching(3, "or the last of them");
+    msh_write_all(a, pcm, 1);
+    send_frame(a, MSH_GAIN, 1, 50, 0);
+    polls(2);
+    watching(2, "not one whose block waits for room");
+    assert_eq(load64(&watched + 8), load64(slot_at(1)), "but the other one");
+    msh_stream_read(st, pcm, 4);
+    polls(3);
+    assert_eq(msh_stream_gain(st), 50, "its turn comes");
+    watching(3, "and it is waited for again");
+
+    var id = msh_shm_create(64);
+    send_frame(a, MSH_WRITE_SHM, 2, 4, id);
+    polls(2);
+    watching(2, "nor one whose shared block waits");
+    msh_stream_read(st, pcm, 4);
+    polls(2);
+    assert_eq(next_kind(a), MSH_ACK, "until it is taken");
+    watching(3, "then again");
+
+    send_frame(a, MSH_DRAIN, 0, 0, 0);
+    polls(2);
+    watching(2, "nor one that waits for its stream to play out");
+    msh_stream_read(st, pcm, 16383);
+    polls(2);
+    assert_eq(next_kind(a), MSH_ACK, "until it has");
+    watching(3, "then again");
+    leave(a);
+    watching(2, "one has left");
+    assert_eq(load64(&watched + 8), load64(slot_at(1)), "the other is still there");
+    leave(b);
+    watching(1, "both have");
+    return 0;
+}
+
+fn test_drain(): i64 {
+    test_group("playing out");
+    var fd = join();
+    var st = load64(slot_at(0) + 8);
+    var pcm = alloc(16383 * 4);
+    msh_stream_write(st, pcm, 16381);
+    # A block that has to wait for room, then the request: both are answered in order.
+    send_frame(fd, MSH_WRITE, 1, 4, 0);
+    msh_write_all(fd, pcm, 16);
+    send_frame(fd, MSH_DRAIN, 0, 0, 0);
+    send_frame(fd, MSH_GAIN, 1, 33, 0);
+    polls(3);
+    msh_stream_read(st, pcm, 16381);
+    polls(3);
+    assert_eq(msh_stream_avail(st), 8, "the last block goes in");
+    assert_eq(fd_wait_ready(fd, 0, 0), 0, "no answer while there is something to play");
+    assert_eq(msh_stream_gain(st), 256, "and the next message waits");
+    msh_stream_read(st, pcm, 3);
+    polls(2);
+    assert_eq(fd_wait_ready(fd, 0, 0), 0, "nor for the very last frame");
+    msh_stream_read(st, pcm, 1);
+    polls(3);
+    assert_eq(next_kind(fd), MSH_ACK, "then it comes");
+    assert_eq(the_word, 0, "with no buffer in it");
+    assert_eq(msh_stream_gain(st), 33, "and the next message is read");
+    send_frame(fd, MSH_DRAIN, 0, 0, 0);
+    polls(2);
+    assert_eq(next_kind(fd), MSH_ACK, "an empty stream has played out already");
+
+    # The client's own call, as far as one process can make it: the first ACK and the
+    # answer are on the socket before it is asked for.
+    var c = alloc(MSH_CL_SZ);
+    store64(c + MSH_CL_FD, fd);
+    store64(c + MSH_CL_MSG, msh_msg_new());
+    store64(c + MSH_CL_WBUF, alloc(MSH_MSG_SZ));
+    store64(c + MSH_CL_INFLIGHT, 1);
+    var slot_fd = load64(slot_at(0));
+    var three: i64[3];
+    msh_srv_ack(slot_fd, 7, &three);
+    msh_srv_ack(slot_fd, 0, &three);
+    assert_eq(msh_client_drain(c), 0, "the client waits for its block, then for the end");
+    assert_eq(load64(c + MSH_CL_INFLIGHT), 0, "and has nothing in flight then");
+    assert_eq(fd_wait_ready(fd, 0, 0), 0, "both answers are read");
+    polls(3);
+    assert_eq(next_kind(fd), MSH_ACK, "the server did get the request");
+    sock_shutdown(slot_fd, 1);
+    send_frame(fd, MSH_DRAIN, 0, 0, 0);
+    polls(3);
+    assert_eq(load64(slot_at(0)), 0, "a client that cannot be told is dropped");
+    assert_eq(msh_client_drain(c), 0 - 6, "and learns that the server is gone");
+    store64(c + MSH_CL_INFLIGHT, 1);
+    assert_eq(msh_client_drain(c), 0 - 6, "before its last block too");
+    sock_close(fd);
+
+    fd = msh_connect();
+    send_frame(fd, MSH_DRAIN, 0, 0, 0);
+    polls(3);
+    assert_eq(next_kind(fd), MSH_ERR, "without a stream there is nothing to play out");
+    sock_close(fd);
+    return 0;
+}
+
+# A client that sends this after its HELLO is disconnected.
+fn refused(kind, argc, a, b, why): i64 {
+    var fd = join();
+    send_frame(fd, kind, argc, a, b);
+    polls(2);
+    assert_eq(next_kind(fd), MSH_ERR, why);
+    assert_eq(next_kind(fd), 0 - 1, "and disconnected");
+    assert_eq(msh_router_count(the_router), 0, "its stream is gone");
+    sock_close(fd);
+    return 0;
+}
+
+fn test_refused(): i64 {
+    test_group("clients that break the protocol");
+    refused(MSH_HELLO, 2, 48000, 2, "a second HELLO");
+    refused(MSH_GAIN, 2, 256, 0, "one word too many");
+    refused(MSH_DRAIN, 1, 0, 0, "a request to play out with a word in it");
+    refused(MSH_WRITE, 1, 2049, 0, "a block over the limit");
+    refused(MSH_WRITE, 1, 0, 0, "an empty block");
+    refused(MSH_WRITE_SHM, 2, 2049, 5, "the same over shared memory");
+    refused(MSH_WRITE_SHM, 2, 64, 0, "a buffer id of 0");
+    refused(MSH_WRITE_SHM, 2, 64, 0 - 3, "a negative one");
+
+    # A word count that cannot be: the frame has no end, so there is nothing to answer.
+    var buf[64];
+    frame(&buf, MSH_GAIN, 5, 0, 0);
+    var fd = join();
+    msh_write_all(fd, &buf, 16);
+    polls(2);
+    assert_eq(next_kind(fd), 0 - 1, "five words are more than a message has");
+    sock_close(fd);
+    frame(&buf, MSH_GAIN, 0 - 1, 0, 0);
+    fd = join();
+    msh_write_all(fd, &buf, 16);
+    polls(2);
+    assert_eq(next_kind(fd), 0 - 1, "and minus one fewer");
+    sock_close(fd);
+
+    # Gone in the middle of a message, and in the middle of a block.
+    fd = join();
+    msh_write_all(fd, &buf, 9);
+    leave(fd);
+    assert_eq(load64(slot_at(0)), 0, "a client that dies half way through a message is dropped");
+    fd = join();
+    send_frame(fd, MSH_WRITE, 1, 4, 0);
+    msh_write_all(fd, &buf, 9);
+    leave(fd);
+    assert_eq(load64(slot_at(0)), 0, "and one that dies half way through a block");
+
+    # The next client in that slot starts clean.
+    fd = join();
+    send_frame(fd, MSH_GAIN, 1, 99, 0);
+    polls(2);
+    assert_eq(msh_stream_gain(load64(slot_at(0) + 8)), 99, "nothing of it is left for the next one");
+    leave(fd);
+    return 0;
+}
+
+fn test_failures(): i64 {
+    test_group("when something fails under a client");
+    # Replies that cannot be written. Closing the server's sending side of the connection
+    # makes its next write fail and leaves its reading side alone.
+    var fd = msh_connect();
+    polls(2);
+    sock_shutdown(load64(slot_at(0)), 1);
+    send_frame(fd, MSH_HELLO, 2, 48000, 2);
+    polls(2);
+    assert_eq(msh_router_count(the_router), 0, "a client that cannot be welcomed has no stream");
+    assert_eq(load64(slot_at(0)), 0, "and no slot");
+    sock_close(fd);
+
+    var id = msh_shm_create(64);
+    fd = join();
+    sock_shutdown(load64(slot_at(0)), 1);
+    send_frame(fd, MSH_WRITE_SHM, 2, 4, id);
+    polls(2);
+    assert_eq(load64(slot_at(0)), 0, "one that cannot be sent its answer is dropped");
+    sock_close(fd);
+
+    # The server freed that buffer with the client, so the id now names nothing.
+    fd = join();
+    send_frame(fd, MSH_WRITE_SHM, 2, 4, id);
+    polls(2);
+    assert_eq(next_kind(fd), 0 - 1, "a buffer that is not there ends the connection");
+    assert_eq(msh_router_count(the_router), 0, "and the stream");
+    sock_close(fd);
+
+    # No memory for the server's copy of a block, shared or inline. The buffers it has
+    # from the tests before are taken away first.
+    fl_free(load64(the_server + 40));
+    store64(the_server + 40, 0);
+    store64(the_server + 48, 0);
+    fl_free(load64(slot_at(0) + MSH_SLOT_PAY));
+    store64(slot_at(0) + MSH_SLOT_PAY, 0);
+    id = msh_shm_create(64);
+    fd = join();
+    fl_fail_after(0);
+    send_frame(fd, MSH_WRITE_SHM, 2, 4, id);
+    polls(2);
+    fl_fail_after(0 - 1);
+    assert_eq(next_kind(fd), 0 - 1, "no memory for a shared block");
+    sock_close(fd);
+    fd = join();
+    fl_fail_after(0);
+    send_frame(fd, MSH_WRITE, 1, 4, 0);
+    polls(2);
+    fl_fail_after(0 - 1);
+    assert_eq(next_kind(fd), 0 - 1, "no memory for an inline one");
+    assert_eq(msh_router_count(the_router), 0, "neither keeps its stream");
+    sock_close(fd);
+    return 0;
+}
+
+fn test_memory(): i64 {
+    test_group("clients that come and go");
+    var pcm = alloc(64);
+    var base = 0;
+    var grown = 0;
+    var i = 0;
+    while (i < 30) {
+        var fd = msh_connect();
+        send_frame(fd, MSH_HELLO, 2, 48000, 2);
+        send_frame(fd, MSH_WRITE, 1, 4, 0);
+        msh_write_all(fd, pcm, 16);
+        var used = alloc_used();
+        polls(4);
+        grown = grown + alloc_used() - used;
+        assert_eq(msh_router_count(the_router), 1, "one client at a time");
+        leave(fd);
+        if (i == 0) { base = fl_live_count(); }
+        i = i + 1;
+    }
+    assert_eq(fl_live_count(), base, "thirty of them take no more than one");
+    assert_eq(grown, 0, "nor does the server's own heap grow");
+
+    # A router with no slot left: the client is told, and its stream is given back.
+    i = 0;
+    while (i < MSH_MAX_STREAMS) { msh_router_add(the_router, msh_stream_new(48000, 1)); i = i + 1; }
+    base = fl_live_count();
+    var late = msh_connect();
+    send_frame(late, MSH_HELLO, 2, 48000, 2);
+    polls(2);
+    assert_eq(next_kind(late), MSH_ERR, "a full mixer refuses");
+    assert_eq(the_word, MISHRAN_ERR_OOM, "and says why");
+    assert_eq(fl_live_count(), base, "the refused stream is given back");
+    sock_close(late);
+    var tbl = msh_router_streams(the_router);
+    i = 0;
+    while (i < MSH_MAX_STREAMS) {
+        var s = load64(tbl + i * 8);
+        msh_router_remove(the_router, msh_stream_id(s));
+        msh_stream_release(s);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A pipe with no room left, both ends set not to wait. Returns the bytes in it.
+fn full_pipe(fds): i64 {
+    sys_pipe(fds);
+    fd_set_nonblocking(load32(fds));
+    fd_set_nonblocking(load32(fds + 4));
+    var buf = alloc(4096);
+    var n = 0;
+    while (1 == 1) {
+        var w = sys_write(load32(fds + 4), buf, 4096);
+        if (w < 0) { return n; }
+        n = n + w;
+    }
+    return n;
+}
+
+fn test_writes(): i64 {
+    test_group("writing to a peer that does not read");
+    var fds[8];
+    var held = full_pipe(&fds);
+    var wr = load32(&fds + 4);
+    var buf = alloc(200000);
+    var t0 = clock_now_ms();
+    assert_eq(msh_write_now(wr, buf, 24), 0 - 7, "a reply is not waited for");
+    assert_lt(clock_now_ms() - t0, 500, "at all");
+    t0 = clock_now_ms();
+    assert_eq(msh_write_all(wr, buf, 24), 0 - 7, "a whole write is, for a while");
+    assert_gte(clock_now_ms() - t0, 900, "about a second");
+
+    # A child reads everything, late. The writer must wait for it and lose nothing.
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_close(wr);
+        sleep_ms(100);
+        var got = 0;
+        while (1 == 1) {
+            var r = sys_read(load32(&fds), buf, 200000);
+            if (r > 0) { got = got + r; }
+            if (r == 0) { break; }
+            if (r < 0) { sleep_ms(1); }
+        }
+        if (got == held + 200000) { sys_exit_group(0); }
+        sys_exit_group(1);
+    }
+    assert_eq(msh_write_all(wr, buf, 200000), 200000, "a slow reader gets it all");
+    sys_close(wr);
+    var status[8];
+    store64(&status, 0);
+    sys_waitpid(pid, &status, 0);
+    assert_eq(load32(&status), 0, "every byte of it");
+    sys_close(load32(&fds));
+
+    sys_pipe(&fds);
+    sys_close(load32(&fds));
+    msh_sigpipe_guard();
+    assert_eq(msh_write_all(load32(&fds + 4), buf, 24), 0 - 7, "a peer that is gone is not waited for");
+    sys_close(load32(&fds + 4));
+    return 0;
+}
+
+# The one-shot reader for a caller with a single peer.
+fn test_try_read(): i64 {
+    test_group("one message from one peer");
+    var fds[8];
+    sys_pipe(&fds);
+    var rd = load32(&fds);
+    var wr = load32(&fds + 4);
+    fd_set_nonblocking(rd);
+    var m = msh_msg_new();
+    var wire[48];
+    assert_eq(msh_try_read_msg(rd, m, &wire), 0, "nothing yet");
+    send_frame(wr, MSH_GAIN, 1, 55, 0);
+    assert_eq(msh_try_read_msg(rd, m, &wire), 1, "a message");
+    assert_eq(msh_msg_kind(m), MSH_GAIN, "its kind");
+    assert_eq(msh_msg_arg(m, 0), 55, "its word");
+    var got[8];
+    store64(&got, 0);
+    # Minus 2^61 words are 0 bytes once multiplied by 8.
+    send_frame(wr, MSH_GAIN, 0, 0, 0);
+    msh_read_frame_nb(rd, &wire, &got);
+    store64(&wire, MSH_GAIN);
+    store64(&wire + 8, 0 - (1 << 61));
+    msh_write_all(wr, &wire, 16);
+    assert_eq(msh_read_frame_nb(rd, &wire, &got), 0 - 1, "a word count that overflows");
+
+    sys_close(wr);
+    assert_eq(msh_try_read_msg(rd, m, &wire), 0 - 1, "the end");
+    var t0 = clock_now_ms();
+    assert_eq(msh_read_exact(rd, &wire, 16), 0 - 6, "the end again");
+    assert_lt(clock_now_ms() - t0, 500, "at once, not after the read budget");
+    sys_close(rd);
+    assert_eq(msh_read_nb(rd, &wire, 16), 0 - 6, "a descriptor that is not open");
+    return 0;
+}
+
+# Whether the file behind buffer `id` is there: 1 or 0. A read of no bytes only opens it.
+fn shm_file(id): i64 {
+    var none[8];
+    return msh_shm_read(id, &none, 0) == 0;
+}
+
+fn test_shm(): i64 {
+    test_group("shared buffers");
+    var b = msh_shm_create(16);
+    assert_gt(b, 0, "a buffer");
+    assert_eq(shm_file(b), 1, "is a file");
+    assert_eq(shm_file(b + 1), 0, "the next one is not there yet");
+    assert_eq(msh_shm_create(0 - 1), 0 - 1, "a negative size makes no buffer");
+    assert_eq(shm_file(b + 1), 0, "and leaves no file behind");
+    var c = msh_shm_create(16);
+    assert_eq(c, b + 2, "though it had taken that number");
+    msh_shm_free(c);
+    assert_eq(msh_shm_free(b), 0, "and it can be freed");
+    var out[16];
+    assert_eq(msh_shm_read(b, &out, 16), 0 - 1, "once");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    MSH_TCP_PORT = 17702;
+    fl_poison_enable();
+    var before = fl_live_count();
+    the_router = msh_router_new();
+    the_server = msh_server_new(the_router);
+    if (the_server == 0) { assert_skip("no loopback"); assert_summary(); return 0; }
+    test_pieces();
+    test_stall();
+    test_inline();
+    test_shared();
+    test_watch();
+    test_drain();
+    test_refused();
+    test_failures();
+    test_memory();
+    msh_server_close(the_server);
+    assert_eq(fl_live_count(), before, "a closed server holds no memory");
+    test_writes();
+    test_try_read();
+    test_shm();
+    assert_eq(fl_poison_violations(), 0, "no block was written outside its bounds");
+    if (assert_summary() > 0) { return 1; }
+    return 0;
+}
+
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

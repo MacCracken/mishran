@@ -28,12 +28,15 @@ include "lib/io.cyr"
 # it selects args_agnos/args_macos/args_win by target itself.
 include "lib/args.cyr"
 include "lib/syscalls.cyr"
+
+# freelist.cyr — the allocator with a free(). Streams and their rings come from it,
+# because they come and go with the clients.
+include "lib/freelist.cyr"
 include "lib/assert.cyr"
 include "lib/bench.cyr"
 
-# thread.cyr (mutex_* / clone-based) precedes fnptr — the router pump loop
-# runs on its own thread once the real vani sink is wired, and per-stream
-# callback dispatch goes through fnptr.
+# thread.cyr + fnptr.cyr — not used by the modules below. They stay in the chain for the
+# programs that include this file and call them.
 include "lib/thread.cyr"
 include "lib/fnptr.cyr"
 
@@ -44,27 +47,26 @@ include "lib/net.cyr"
 
 # ================================================================
 # vani — the audio output sink (core `audio_*` PCM shim).
-# VENDORED single file (vendor/vani-core.cyr) produced from vani's
-# `dist/vani-core.cyr` bundle, NOT a git `[deps.vani]` dep: since vani's
-# 0.9.9 all-stdlib cut, resolving vani as a git dep drags in its whole
-# `[deps].stdlib` (yukti/patra/chrono) even though the core shim only needs
-# the base stdlib set already declared above. Vendoring compiles just the shim
-# against mishran's own stdlib list. Mirrors cyrius-doom / -polyomino / -bb.
-# (Provenance: vani 1.2.2.) route.cyr calls audio_open_playback /
-# audio_set_params / audio_write / audio_prepare / audio_drain / audio_close, plus
-# audio_write_nb / audio_avail (the non-blocking sink API new in vani 1.1.0, used by
-# the cooperative msh_router_pump_nb) — so this must precede src/route.cyr.
-# All eight are byte-identical in signature at 1.2.2; the 1.1.0 -> 1.2.2 delta is
-# purely ADDITIVE (audio_set_params_fmt + internal _hwp_* interval helpers), so no
-# route.cyr call site changed. vani's own dist/vani-core.deps lists a `tagged` leaf
-# the core profile does not actually reference — deliberately NOT added to [deps].
+# VENDORED single file: vendor/vani-core.cyr is a byte copy of `dist/vani-core.cyr` at
+# vani's tag 1.3.2. The stdlib carries vani too (lib/vani.cyr), but that is the full
+# library with its device enumeration, and it brings yukti, patra, fs and process with it.
+# The core shim needs only syscalls, alloc and string.
+#
+# A `[deps.vani]` entry that names the core module alone also resolves without the rest.
+# It is not used because `cyrius distlib` would then leave `vani` out of
+# dist/mishran.deps, and a consumer of the bundle needs that leaf: the bundle calls
+# audio_* and defines none of them.
+#
+# route.cyr calls audio_open_playback / audio_set_params / audio_prepare / audio_write /
+# audio_write_nb / audio_avail / audio_drain / audio_close, so this must precede
+# src/route.cyr.
 # ================================================================
 include "vendor/vani-core.cyr"
 
 # ================================================================
 # mishran domain modules — flat, dependency order.
 # error.cyr is dep-free. stream.cyr (MshStream + ring buffer) builds on
-# error.cyr; mix.cyr (msh_mix fan-in + resample stub) consumes streams;
+# error.cyr; mix.cyr (msh_mix fan-in + resampler) consumes streams;
 # route.cyr (MshRouter — the single-writer sink owner) drives mix over its
 # registered streams.
 # ================================================================

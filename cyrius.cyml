@@ -5,10 +5,10 @@ description = "mishran (मिश्रण — mixing) — pure-Cyrius software 
 license = "GPL-3.0-only"
 repository = "https://github.com/MacCracken/mishran"
 language = "cyrius"
-cyrius = "6.7.18"
+cyrius = "6.7.24"
 
-# mishran is a library — no CLI binary yet. `cyrius build` targets a smoke
-# program that links the full include chain to prove lib.cyr parses clean.
+# mishran is a library first: `cyrius build` targets a smoke program that links
+# the full include chain. The daemon is programs/mishrand.cyr.
 # Consumers (aethersafha / desktop audio clients) pull `dist/mishran.cyr`
 # via a `[deps.mishran]` entry pointing at a git tag.
 [build]
@@ -24,18 +24,10 @@ output = "build/mishran-smoke"
 # and verifying the bundle compiles clean.
 #
 # Consumers: `dist/mishran.deps` is the authority for what a consumer's own
-# [deps].stdlib must carry — read it, don't retype it here. ⛔ This line used to
-# say "`net` + `result`" and that was an UNDER-REPORT: route.cyr calls
-# audio_open_playback / audio_write_nb / audio_avail, which mishran satisfies
-# in-repo from the VENDORED vendor/vani-core.cyr — but `vendor/` is NOT a [lib]
-# module, so the bundle carries the CALLS with no definition and a consumer
-# building from the two named leaves got undefined `audio_*`. The sidecar was
-# pure inference under the old 6.5.36 pin and propagated the same gap. cyrius
-# 6.5.37's COMPILE-VERIFIED sidecar caught it at the 6.6.2 bump and re-added the
-# 9 missing leaves (vani + its transitive yukti/sakshi/patra/freelist/chrono/fs/
-# hashmap/process), 14 -> 23. Note this is exactly the transitive set the
-# vendoring above avoids for MISHRAN's build; it is unavoidable for a consumer
-# of the dist, which has no vendored shim.
+# [deps].stdlib must carry — read it, don't retype it here. It names `vani`,
+# although mishran's own build never opens lib/vani.cyr: `vendor/` is NOT a [lib]
+# module, so the bundle carries the audio_* calls with no definition, and a
+# consumer gets them from the stdlib's vani.
 [lib]
 modules = [
     "src/error.cyr",
@@ -49,9 +41,7 @@ modules = [
 ]
 
 [deps]
-# Stdlib base set for the mixer scaffold. "thread" is present now because
-# the router pump loop (route.cyr) runs on its own thread once the real
-# sink is wired; "fnptr" for the eventual per-stream callback dispatch.
+# What src/lib.cyr includes.
 stdlib = [
     "string",
     "fmt",
@@ -61,6 +51,7 @@ stdlib = [
     "vec",
     "str",
     "syscalls",
+    "freelist", # streams and their rings are given back when a client leaves
     "assert",
     "bench",
     "thread",

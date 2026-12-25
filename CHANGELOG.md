@@ -13,11 +13,175 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > src == dst so the handshake closed **only under the hook**. On an ordinary boot mishran's
 > two-proc loopback path could not connect at all. The hook, its `build.sh` define and the
 > smoke script were all **deleted 2026-08-03**. TCP-on-loopback is not the local IPC transport —
-> the replacement is the agnos socket (`anu`), agnos `docs/development/planning/ipc.md` §9-§10.
+> the replacement is agnos's channel calls (`chan_op` #97; "`anu`" was a working name for them and
+> survives in entries below), agnos `docs/development/planning/ipc.md` §9-§10.
 > Individual claims below carry inline markers. History is preserved deliberately; do not cite it
 > as proof, and do not re-add the hook under any name.
 
 ## [Unreleased]
+
+## [0.6.0] - 2026-12-24
+
+Seven of the eight faults 0.5.6 filed are fixed, and so are others found on the way. The eighth
+was the two divides per output sample of the resampler: one is gone, and one stays because taking
+it out gained nothing (under "Changed"). The figures marked "before" are 0.5.8 built with its own
+6.7.18.
+
+### Added
+
+- `msh_server_tick(s)`: one round of a mixing daemon's loop, waiting included. `mishrand` is
+  now a loop around it.
+- `msh_client_drain(c)` and the message `MSH_DRAIN`: wait until everything written has been
+  mixed. `msh_client_close` is a stop and always was: what the server still holds is not
+  played. With two processes and a stand-in device on Linux, a client that wrote 73,728 frames
+  and closed lost the last 1,024. With the drain none are lost. A server before 0.6.0 does not
+  know the message and disconnects, which the client sees as -6.
+- `msh_stream_release(s)`: give a stream and its ring back.
+- `msh_stream_read_rate(s, out, frames, out_cap, out_rate)`: read a stream at another rate, with
+  the position kept in the stream.
+- `msh_router_blocks(r)`: how many blocks the device has taken.
+- `msh_read_nb`, `msh_read_frame_nb`, `msh_write_now`: the socket calls of a server that does not
+  wait.
+- Test suites in `tests/tcyr/`: `mix`, `stream`, `sink`, `server` and `wait`, 497 assertions.
+  Before, the repo had three self-checking programs in CI. CI now also runs the five probes
+  that need no sound card.
+
+### Fixed
+
+- **One client could hold up all the others.** The server waited for the rest of a message or of
+  an inline block. Half a header stopped it for 1.4 to 1.7 seconds, and an ordinary small inline
+  block for 41 ms. It now takes what has arrived and goes on: both cost under a millisecond.
+- **On agnos a silent client stopped the server for 30 seconds and was then thrown out.** The
+  read there waits for the socket's timeout, and the old code took "nothing yet" for the end of
+  the connection, and the end for "nothing yet". Measured on agnos 1.58.2 in QEMU: 30.0 seconds
+  before, none now, and the client stays.
+- **On agnos the end of the last sound was repeated for as long as nothing else played.** The
+  sound card plays its ring round and round, and the daemon stopped writing when its last client
+  left. It now keeps a little silence queued.
+- **A client that writes less than a block at a time was full of holes.** The server took one
+  message from each client and then mixed 1,024 frames, whatever had arrived. Two processes and a
+  stand-in device on Linux, 48 kHz: a client writing 512 frames at a time was heard as half
+  silence, one writing 256 as three quarters silence, and a 96 kHz client writing 1,024 as half
+  silence. On Linux `msh_server_tick` now waits up to about 5 ms for a stream that is late, and in
+  the same tests none of these clients has a hole. On agnos the pump holds the block back while
+  the device has enough queued. A paused stream is not waited for.
+- **On agnos with more than one CPU, a client got only one block across every 10 to 20 ms.** A
+  block is one message and one answer, and both sides looked for them once per timer interrupt. A
+  client that writes 256 frames, 5 ms of sound, at a time could not keep up. Both sides now wait
+  with calls that end when the message arrives, and the server waits for all its clients at once.
+  One second of sound in such writes took the client 2.1 s to hand over on two CPUs and 3.7 s on
+  four, and now takes 0.45 s on either. That is agnos 1.58.2 in QEMU with the emulator's clock tied
+  to the instructions it runs (`-icount`), so that the load of the host does not count. Under
+  "Verified" is what was heard, and under "Still open" what is left for smaller writes.
+  `programs/mishclient.cyr` no longer gives up its CPU after each block.
+- **A mix that fits was clipped anyway.** Every stream was clamped as it was added, so
+  20000 + 20000 - 25000 gave 7767 and the result depended on the order. The sum is clamped once
+  and gives 15000.
+- **44.1 kHz streams lost the last frame of every block and ran 0.085 % slow.** Ten blocks held
+  ten silent frames, and now none.
+- **A full stereo ring could swap left and right.** It ended on half a frame. A stream now takes
+  whole frames only.
+- **A stream was never given back.** The server lost 65,656 bytes per client that came and went.
+  It now loses none.
+- **An idle daemon on Linux held a core.** It went round 65,000 to 94,000 times in an idle second.
+  Now it is 190 times.
+- `msh_router_pump_nb` reports a sink that answers with an error. It took the error for "no room
+  yet", so the sound stopped and every call still said `MISHRAN_OK`.
+- `msh_write_all` waits for room on every target, and goes on after a signal.
+- A stereo stream mixed into more than two channels no longer makes the mixer read past a frame.
+  The channels past the second got samples of the next frames. The router's own sink is stereo, so
+  only a program that calls `msh_mix` or `msh_mix_ws` itself could meet it.
+- `msh_shm_create` answers -1 when the file cannot be given its size, and leaves no file behind.
+- `MSH_WRITE_SHM` with a buffer id of 0 or less is refused. 0 would have been taken for "the
+  samples follow on the socket".
+- `mishrand` ends with 3 when the device has failed 50 times in a row. Before, it went on in
+  silence.
+- `programs/mishclient.cyr` prints nothing while it streams: a line on the agnos console can take
+  longer than the server has sound queued.
+- Every program ends through `SYS_EXIT`. Nine of the fourteen used the number 60, which on agnos is
+  another call.
+- `README.md` said that vani was not wired. It has been since 0.3.0.
+
+### Changed
+
+- **Toolchain `6.7.18` → `6.7.24`.**
+- **`dist/mishran.cyr` needs a newer toolchain than 0.5.8's, which cyrius 6.6.19 could build.** For
+  agnos it needs 6.7.22 or later, the first whose stdlib has `sys_epoll_set`: an older one refuses
+  every program that includes the bundle. On Linux and Windows a program that calls
+  `msh_client_connect` needs 6.7.9 or later, for `sock_set_nodelay`, and one that only mixes or
+  serves needs 6.7.2 or later, for `const`. An app moves its own `cyrius` pin before its mishran
+  tag.
+- **`vendor/vani-core.cyr` is vani 1.3.2's**, a byte copy of its `dist/vani-core.cyr`.
+- **On agnos `msh_router_pump_nb` writes silence as late as it can.** The server no longer waits
+  for a client, so the pump comes round while a client is still a moment late, and silence written
+  then is a hole in its sound. A block that some stream cannot fill now goes out only when fewer
+  than 2,048 frames are left on the device, and a sound that follows silence starts with at least
+  that much queued. If its first block is still arriving when the device needs one, silence goes
+  in once more and the sound starts a block later. A daemon with its own loop should call it
+  without streams too, or the end of the last sound repeats.
+- `dist/mishran.deps` names one more stdlib module, `freelist`.
+- A client that stops in the middle of a message keeps its place. Before, it was dropped after
+  the wait described above, and the wait was the problem.
+- The client's socket sends small messages at once (`TCP_NODELAY`).
+- `msh_mix` and `msh_mix_ws` refuse a sink of more than 512 channels with
+  `MISHRAN_ERR_FORMAT`. `msh_mix_ws` no longer needs its `inbuf`: the parameters stay, and 0 is
+  fine.
+- Mixing is faster. A block of 1,024 frames, the median of twelve alternating runs that each take
+  the fastest of 400, on a busy machine, before → now: one 48 kHz stream 71 → 48 µs, eight
+  503 → 243 µs, one 44.1 kHz stream 122 → 80 µs, eight 932 → 488 µs. In an earlier measurement
+  the new compiler alone took about 15 % off.
+- The resampler divides once per output sample and no longer once more per frame. An exact
+  multiply in place of the last divide was tried and is not in: eight 44.1 kHz streams took
+  542 µs a block with it and 518 µs with the divide, the medians of 24 alternating runs on x86-64.
+  A rounded multiply took 504 µs and gave samples that are off by one. `msh_resample`, which the
+  mixer no longer calls, is as it was.
+- CI and the release workflow download the toolchain installer before they run it. Piped into
+  `sh`, a failed download is an empty script that succeeds.
+
+### Verified
+
+- Two ordinary processes on agnos 1.58.2 in QEMU, `mishduplex` and `mishclient`, with no hook that
+  touches the network. The emulated sound card captured the whole 440 Hz tone in eight runs of
+  eight, four with one CPU and four with four.
+- The daemon's loop on the same kernel with one, two and four CPUs, and a client that plays one
+  second of sound in writes of 256 frames. The host was busy, with a load of 24 to 39 on its 16
+  CPUs. Of 269 such sounds 265 came through whole. One had a hole of 5 ms, one had three of 5 ms,
+  and two lacked 2,048 frames at one place. Those last are probably the emulator's, whose own sound
+  buffer has that size. With the emulator's clock tied to its instructions 57 of 57 were whole.
+- Two clients that play at the same time, each one second in writes of 256 frames, one on the left
+  channel and one on the right. With the emulator's clock tied to its instructions 24 of 24 sounds
+  were whole on two and four CPUs. On the busy host, now with a load of 50 to 85, 135 of 144 were
+  whole: one lacked 2,048 frames, and eight, in three of twelve runs, had 5 to 28 holes each. On
+  one CPU it depends on when the second program is started, see "Still open".
+- In six runs two clients that never play were connected too, one that said hello and nothing else
+  and one that had stopped in the middle of a header. The daemon served the others, and in the five seconds after
+  the last of them nothing more was heard.
+- Not run on agnos hardware, and on Linux not with a sound card.
+
+### Still open
+
+- The channel transport on agnos. An app that the mixer did not start cannot be given a channel:
+  `CH_HANDOFF` and `CH_DIAL` are reserved and not implemented in agnos 1.58.2.
+- Very small writes on agnos with more than one CPU. A client has one block under way at a time, so
+  every write waits for an answer. On the busy host described above that took 0.7 to 1.8 ms for
+  writes of 64 frames, which last 1.3 ms, and 5 sounds of 10 had holes. Writes of 128 frames were
+  whole in 10 of 10. In an earlier round, under a higher load, writes of 128 were whole in 7 of 10
+  and writes of 64 in none. With one CPU, or with the emulator's clock tied to its instructions,
+  neither ever had a hole. An app should write 256 frames or more at a time.
+- On agnos with one CPU, a program that is started in the first moments of a sound can put holes in
+  it. In 36 pairs of clients started right after each other, ten of the first sounds had one to
+  three holes, all of which began in the first 130 ms. Loading such a program, 225 KB, took 74 to
+  103 ms with the emulator's clock tied, and at its start a sound has little queued. When the second program had been loaded
+  before, or was started 0.2 to 0.45 s into the sound, none of 42 had a hole and one lacked 2,048
+  frames.
+- On agnos a piece of the last sound can be heard again when the daemon does not get to run for
+  longer than the silence it keeps queued, 85 ms without a client. The sound card then goes on
+  round its ring, which holds a third of a second. On the busy host a client started 0.4 s after
+  the one before had ended was preceded by such a piece 56 times in 170, up to 170 ms long. When
+  it was started 0.9 s after, by when the ring holds only silence, that happened in none of 80.
+  With the emulator's clock tied to its instructions it never happened.
+- The F32 mix path, and a pump on its own thread. agnos has threads since 1.58.0, but this
+  toolchain's `lib/thread.cyr` runs a thread's body inside `thread_create` there.
 
 ## [0.5.8] - 2026-12-10
 
@@ -317,6 +481,9 @@ protocol fuzzing was done — specific hostile values were tested, not a generat
   and dropped** where they were previously served.
 
 ### Filed, not fixed — the rest of the sweep
+
+> The first seven are fixed in 0.6.0. Of the two divides in the last one, one is gone and one
+> stays: see "Changed" there.
 
 - **P1 `nonblocking-slot-read-state-machine`** — the real cure for the read stall above.
   Per-slot accumulation buffer, byte-offset/expected-length pair, resume path. 0.6.0.

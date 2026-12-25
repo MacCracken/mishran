@@ -1,31 +1,27 @@
 # programs/mishrand.cyr — the mishran mixing DAEMON (the runnable server).
 #
-# ⛔⛔ THE TRANSPORT THIS DAEMON LISTENS ON IS RETIRED (2026-08-03). TCP-on-loopback is NOT
-# the local IPC transport — operator ruling. The replacement is the agnos socket (`anu`,
-# agnos `docs/development/planning/ipc.md` §9). Read the loopback:7701 wiring below as the
-# SHAPE to re-target, not as the shipping design. The related `MISHRAN_DUPLEX_SELFTEST`
-# kernel hook (which assigned `net_ip = 0x7F000001` so a loopback connect could match a
-# 4-tuple on agnos at all) and its smoke are DELETED, and every agnos two-proc green they
-# produced is retracted — see the notice atop CHANGELOG.md and ipc.md §10. Note the split:
-# the MIXING half of this daemon (router, streams, gains, `msh_router_pump_nb` cooperative
-# pacing to the vani sink) is sound and untouched by the retraction; only the wire it
-# accepts clients over is dead. `serve_probe` below is a HOST (Linux) probe and remains
-# honest — Linux loopback works; agnos was the rigged case.
+# Opens the single vani sink, listens for app clients on loopback:7701, and runs the
+# real-time loop: serve each client (its PCM goes into its stream's ring) and pump the
+# mixed block to the sink (msh_server_tick). This is what a desktop runs so that many
+# apps — a player, a game, notifications — share the ONE hardware writer, each with its
+# own level and a master level.
 #
-# Opens the single vani sink, listens for app clients on loopback:7701, and runs
-# the real-time loop: service each client (drain its PCM into its stream ring) +
-# pump the mixed block to the sink. `audio_write` inside the pump blocks until the
-# device can take more, so it paces the loop to real time (no manual timer). This
-# is what a desktop runs so that many apps — a player, a game, notifications —
-# share the ONE hardware writer, each with its own level and a master level.
+# On agnos the loopback socket is not the final wire: see src/transport.cyr.
 #
 # The serving half is proven by serve_probe (over real loopback), the pump half by
-# pump_probe (real hardware); mishrand composes them. With no audio device (a
-# headless box) it degrades cleanly — reports and exits 2 rather than busy-spin.
+# pump_probe (real hardware), and the loop body by tests/tcyr/sink.tcyr (over a stand-in
+# sink). Exits: 1 the port is taken, 2 no audio device, 3 the device stopped taking audio.
 
 include "src/lib.cyr"
 
-fn md_say(s): i64 { return syscall(1, 1, s, strlen(s)); }
+enum MdCfg {
+    # A pump that fails is tried again after a pause; this many failures in a row (about a
+    # second) mean the device is gone, and a supervisor can start the daemon again.
+    MD_BAD_MAX  = 50;
+    MD_BAD_WAIT = 20;    # ms
+}
+
+fn md_say(s): i64 { return sys_write(1, s, strlen(s)); }
 
 fn main(): i64 {
     alloc_init();
@@ -46,26 +42,21 @@ fn main(): i64 {
     }
     md_say("mishrand: vani sink open — mixing app streams (Ctrl-C to stop)\n");
 
-    # Real-time service loop: accept + drain clients, then pump the mix to the sink.
-    # Pump ONLY when a client is registered — a blocking audio_write on an idle
-    # (silent) sink would otherwise monopolise the CPU and starve a just-spawned
-    # client before it can even connect. Idle → just poll + yield.
-    while (1 == 1) {
-        msh_server_poll(server);       # accept new clients + read their PCM into rings
-        if (msh_router_count(router) > 0) {
-            msh_router_pump_nb(router); # mix every stream -> vani sink (NON-blocking: emits a
-            # block when the DAC has room, else returns — so a
-            # blocking write never starves a concurrent client proc)
+    var bad = 0;                       # pumps in a row that failed
+    while (bad < MD_BAD_MAX) {
+        if (msh_server_tick(server) == MISHRAN_OK) {
+            bad = 0;
+        } else {
+            bad = bad + 1;
+            fd_wait_ready(msh_server_lfd(server), 0, MD_BAD_WAIT);
         }
-        #ifdef CYRIUS_TARGET_AGNOS
-        sys_sched_yield();             # let the client proc(s) run (cooperative, DAC-paced)
-        #endif
     }
 
-    # Unreachable — a daemon runs until killed. Left for symmetry / a future
-    # signal-driven shutdown (msh_server_close + msh_router_close).
-    return 0;
+    md_say("mishrand: the audio device stopped taking audio; exiting\n");
+    msh_server_close(server);
+    msh_router_close(router);
+    return 3;
 }
 
-var rc = main();
-syscall(60, rc);
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

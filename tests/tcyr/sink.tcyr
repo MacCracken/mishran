@@ -1,0 +1,602 @@
+# tests/tcyr/sink.tcyr — the router against a stand-in sound device.
+#
+# This file brings in the modules one by one and gives its own audio_* in place of
+# vendor/vani-core.cyr, so that a device can take part of a block, underrun, stall, or
+# fail on command, on a machine without one.
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/syscalls.cyr"
+include "lib/freelist.cyr"
+include "lib/result.cyr"
+include "lib/net.cyr"
+include "lib/chrono.cyr"
+include "lib/assert.cyr"
+
+# ---- the stand-in device ----
+var dev_script = 0;       # up to 1024 answers, one per write: >= 0 frames taken, < 0 error
+var dev_at = 0;           # the next answer
+var dev_pcm = 0;          # everything taken, in order
+var dev_frames = 0;       # frames in dev_pcm
+var dev_prepared = 0;     # audio_prepare calls
+var dev_room = 0;         # what audio_avail answers
+var dev_params = 0;       # what audio_set_params answers
+var dev_closed = 0;       # audio_close calls
+var dev_drained = 0;      # audio_drain calls
+var dev_missing = 0;      # 1 = audio_open_playback fails
+
+fn dev_reset(): i64 {
+    if (dev_script == 0) { dev_script = alloc(1024 * 8); dev_pcm = alloc(1 << 20); }
+    dev_at = 0; dev_frames = 0; dev_prepared = 0; dev_room = 100000; dev_params = 0;
+    dev_closed = 0; dev_drained = 0; dev_missing = 0;
+    var i = 0;
+    while (i < 1024) { store64(dev_script + i * 8, 1 << 20); i = i + 1; }
+    return 0;
+}
+# Set answer `i`.
+fn dev_say(i, v): i64 { store64(dev_script + i * 8, v); return 0; }
+
+fn dev_take(buf, frames): i64 {
+    var a = load64(dev_script + dev_at * 8);
+    dev_at = dev_at + 1;
+    if (a < 0) { return a; }
+    if (a > frames) { a = frames; }
+    memcpy(dev_pcm + dev_frames * 4, buf, a * 4);
+    dev_frames = dev_frames + a;
+    return a;
+}
+
+fn audio_open_playback(card, device): i64 { if (dev_missing == 1) { return 0; } return 77; }
+fn audio_set_params(dev, rate, channels, bits): i64 {
+    if (rate != 48000) { return 0 - 22; }
+    if (channels != 2) { return 0 - 22; }
+    if (bits != 16) { return 0 - 22; }
+    return dev_params;
+}
+fn audio_prepare(dev): i64 { dev_prepared = dev_prepared + 1; return 0; }
+fn audio_write(dev, buf, frames): i64 { return dev_take(buf, frames); }
+fn audio_write_nb(dev, buf, frames): i64 { return dev_take(buf, frames); }
+fn audio_avail(dev): i64 { return dev_room; }
+fn audio_drain(dev): i64 { dev_drained = dev_drained + 1; return 0; }
+fn audio_close(dev): i64 { dev_closed = dev_closed + 1; return 0; }
+
+# The server's sleep, counted instead of slept. The last definition of a function is the
+# one the whole program uses, and the compiler warns that there are two.
+var naps = 0;             # calls
+var nap_fd = 0;           # what the last one waited for
+var nap_ms = 0;           # and how long at most
+fn fd_wait_ready(fd, want_write, timeout_ms): i64 {
+    naps = naps + 1;
+    nap_fd = fd;
+    nap_ms = timeout_ms;
+    return 0;
+}
+
+include "src/error.cyr"
+include "src/stream.cyr"
+include "src/mix.cyr"
+include "src/route.cyr"
+include "src/proto.cyr"
+include "src/shm.cyr"
+include "src/transport.cyr"
+include "src/server.cyr"
+
+# The server's short nap between two looks at a late client, counted as well. While it
+# naps the client can act: the message in `answer` goes out during nap number `answer_at`.
+var gaps = 0;
+var answer = 0;
+var answer_len = 0;
+var answer_fd = 0;
+var answer_at = 0;
+fn _msh_nap(): i64 {
+    gaps = gaps + 1;
+    if (gaps == answer_at) { msh_write_all(answer_fd, answer, answer_len); sleep_ms(2); }
+    return 0;
+}
+
+# A router with the device open and one stream holding `frames` stereo frames, each
+# sample its own number.
+var the_stream = 0;
+fn ready_router(frames): i64 {
+    dev_reset();
+    var r = msh_router_new();
+    assert_eq(msh_router_open(r, 0, 0), MISHRAN_OK, "the device opens");
+    var s = msh_stream_new(48000, 2);
+    msh_router_add(r, s);
+    var buf = alloc(frames * 4 + 8);
+    var i = 0;
+    while (i < frames * 2) { store16(buf + i * 2, i); i = i + 1; }
+    msh_stream_write(s, buf, frames);
+    the_stream = s;
+    dev_prepared = 0;
+    return r;
+}
+
+# How many samples the device got out of order, or a wrong total.
+fn heard(frames): i64 {
+    if (dev_frames != frames) { return 0 - 1; }
+    var bad = 0;
+    var i = 0;
+    while (i < frames * 2) { if (load16(dev_pcm + i * 2) != i) { bad = bad + 1; } i = i + 1; }
+    return bad;
+}
+
+fn test_open(): i64 {
+    test_group("opening and closing");
+    dev_reset();
+    var r = msh_router_new();
+    assert_eq(msh_router_pump(r), MISHRAN_ERR_NO_SINK, "no device yet");
+    assert_eq(_msh_pump_if_room(r), MISHRAN_ERR_NO_SINK, "nor for the other pump");
+    dev_missing = 1;
+    assert_eq(msh_router_open(r, 0, 0), MISHRAN_ERR_NO_SINK, "no such device");
+    dev_missing = 0;
+    dev_params = 0 - 22;
+    assert_eq(msh_router_open(r, 0, 0), MISHRAN_ERR_NO_SINK, "a device that refuses the format");
+    assert_eq(dev_closed, 1, "is closed again");
+    dev_params = 0;
+    assert_eq(msh_router_open(r, 0, 0), MISHRAN_OK, "a good one opens");
+    assert_eq(dev_prepared, 1, "and is prepared");
+    msh_router_close(r);
+    assert_eq(dev_drained, 1, "closing drains");
+    assert_eq(dev_closed, 2, "and closes");
+    assert_eq(msh_router_sink(r), 0, "the router has no sink then");
+    return 0;
+}
+
+fn test_pump(): i64 {
+    test_group("the blocking pump");
+    var r = ready_router(1024);
+    dev_say(0, 100);
+    dev_say(1, 0);
+    dev_say(2, 0 - 32);
+    dev_say(3, 900);
+    assert_eq(msh_router_pump(r), MISHRAN_OK, "a block taken in pieces");
+    assert_eq(heard(1024), 0, "arrives whole and in order");
+    assert_eq(dev_prepared, 1, "one underrun, one prepare");
+
+    r = ready_router(1024);
+    dev_say(0, 100);
+    dev_say(1, 0 - 5);
+    assert_eq(msh_router_pump(r), MISHRAN_ERR_SINK_WRITE, "an error ends the block");
+    assert_eq(dev_at, 2, "at once");
+
+    r = ready_router(1024);
+    var i = 0;
+    while (i < 40) { dev_say(i, 0); i = i + 1; }
+    assert_eq(msh_router_pump(r), MISHRAN_ERR_SINK_SHORT, "a device that takes nothing");
+    assert_eq(dev_at, 17, "is given 16 more tries");
+
+    r = ready_router(1024);
+    i = 0;
+    while (i < 40) { dev_say(i, 0 - 32); i = i + 1; }
+    assert_eq(msh_router_pump(r), MISHRAN_ERR_SINK_SHORT, "one that only underruns");
+    assert_eq(dev_at, 17, "gets the same");
+    return 0;
+}
+
+fn test_if_room(): i64 {
+    test_group("the pump that does not wait");
+    var r = ready_router(2048);
+    dev_room = 1023;
+    assert_eq(_msh_pump_if_room(r), MISHRAN_OK, "no room for a block is no error");
+    assert_eq(dev_at, 0, "nothing is written");
+    assert_eq(msh_stream_avail(the_stream), 4096, "and the stream keeps its samples");
+    dev_room = 1024;
+    assert_eq(_msh_pump_if_room(r), MISHRAN_OK, "room for exactly one");
+    assert_eq(heard(1024), 0, "and it is the first one");
+    dev_room = 0 - 1;
+    assert_eq(_msh_pump_if_room(r), MISHRAN_ERR_SINK_WRITE, "a dead device is an error, not a full one");
+    assert_eq(msh_stream_avail(the_stream), 2048, "and costs no samples");
+    dev_room = 1024;
+    dev_say(1, 500);
+    assert_eq(_msh_pump_if_room(r), MISHRAN_ERR_SINK_SHORT, "half a block is reported");
+    dev_say(2, 0 - 5);
+    assert_eq(_msh_pump_if_room(r), MISHRAN_ERR_SINK_WRITE, "and so is a failed write");
+    return 0;
+}
+
+# A stream in `r` at `rate`, holding `n` samples.
+fn also(r, rate, ch, n): i64 {
+    var s = msh_stream_new(rate, ch);
+    msh_router_add(r, s);
+    msh_stream_write(s, alloc(n * 2 + 8), n / ch);
+    return s;
+}
+
+# The stand-in's room when `n` of the 16383 frames it takes are queued.
+fn queued(n): i64 { dev_room = 16383 - n; return 0; }
+
+fn test_ahead(): i64 {
+    test_group("silence is not queued early");
+    var r = ready_router(1500);
+    queued(0);
+    assert_eq(_msh_pump_if_room(r), MISHRAN_OK, "a device that has run dry");
+    assert_eq(dev_at, 3, "is given three blocks");
+    assert_eq(msh_router_blocks(r), 3, "which are counted");
+    var i = 0;
+    var loud = 0;
+    while (i < 4096) { if (load16(dev_pcm + i * 2) != 0) { loud = loud + 1; } i = i + 1; }
+    assert_eq(loud, 0, "2048 frames of silence");
+    assert_eq(load16(dev_pcm + 2048 * 4 + 2), 1, "and then the sound from its start");
+    assert_eq(load16(dev_pcm + 3071 * 4 + 2), 2047, "to the end of the block");
+
+    queued(2048);
+    assert_eq(_msh_pump_if_room(r), MISHRAN_OK, "a client that is late is no error");
+    assert_eq(dev_at, 3, "its 476 frames wait for the rest of the block");
+    assert_eq(msh_stream_avail(the_stream), 952, "and stay in the stream");
+    assert_eq(msh_router_blocks(r), 3, "a block held back is not counted");
+    queued(2047);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 4, "until the device needs them");
+    assert_eq(dev_frames, 4096, "as a whole block");
+    assert_eq(load16(dev_pcm + 3547 * 4), 2998, "with what there was");
+    assert_eq(load16(dev_pcm + 3548 * 4), 0, "and silence after it");
+
+    # A sound in progress: its next block follows at once, however little is queued.
+    msh_stream_write(the_stream, dev_pcm + 8192, 1024);
+    queued(1);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 5, "no silence goes into a sound");
+    assert_eq(load16(dev_pcm + 4096 * 4 + 2), 1, "the block follows");
+    msh_stream_write(the_stream, dev_pcm + 8192, 100);
+    queued(0);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 6, "nor before a last piece, even on a dry device");
+    assert_eq(load16(dev_pcm + 5120 * 4 + 2), 1, "it is played");
+    msh_stream_write(the_stream, dev_pcm + 8192, 1024);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 9, "a sound that had stopped anyway starts again with silence");
+    assert_eq(load16(dev_pcm + 6144 * 4 + 2), 0, "real silence, not the last block again");
+    assert_eq(load16(dev_pcm + 8192 * 4 + 2), 1, "and then goes on");
+
+    # After a silent block the next sound gets the queue filled up, not a fixed amount.
+    queued(2047);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 10, "nothing to play, one silent block");
+    msh_stream_write(the_stream, dev_pcm + 8192, 1024);
+    queued(1024);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 12, "one block of silence is missing, then the sound");
+    assert_eq(load16(dev_pcm + 10240 * 4 + 2), 0, "the silence");
+    assert_eq(load16(dev_pcm + 11264 * 4 + 2), 1, "the sound");
+    queued(2047);
+    _msh_pump_if_room(r);
+
+    # Silence that was filled up ahead of a sound does not count as the sound.
+    queued(1500);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 14, "a stream with nothing");
+    msh_stream_write(the_stream, dev_pcm + 8192, 1024);
+    queued(1024);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 16, "gets the queue filled up when its sound comes");
+    queued(2047);
+    _msh_pump_if_room(r);
+
+    # A sound shorter than a block waits for more of itself once, and then it is played.
+    msh_stream_write(the_stream, dev_pcm + 8192, 10);
+    queued(1500);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 18, "silence first");
+    assert_eq(msh_stream_avail(the_stream), 20, "with the short sound still waiting");
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 19, "then the sound");
+    assert_eq(msh_stream_avail(the_stream), 0, "all of it");
+
+    # The start of a sound may come in pieces, just when the device needs the next block.
+    queued(2047);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 20, "silence again");
+    msh_stream_write(the_stream, dev_pcm + 8192, 768);
+    queued(2048);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 20, "a sound that has begun waits for the rest of its first block");
+    queued(2047);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 21, "the device needs a block before that");
+    assert_eq(load16(dev_pcm + 20480 * 4 + 2), 0, "and gets silence");
+    assert_eq(msh_stream_avail(the_stream), 1536, "not the piece");
+    msh_stream_write(the_stream, dev_pcm + 8192, 256);
+    queued(3071);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 22, "the rest comes and the block goes out");
+    assert_eq(load16(dev_pcm + 21504 * 4 + 2), 1, "from the start of the sound");
+    assert_eq(msh_stream_avail(the_stream), 0, "in one piece");
+    queued(2047);
+    _msh_pump_if_room(r);
+    msh_stream_write(the_stream, dev_pcm + 8192, 768);
+    queued(2048);
+    _msh_pump_if_room(r);
+    queued(2047);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 24, "that is done once");
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 25, "if nothing more comes, the piece is played");
+    assert_eq(msh_stream_avail(the_stream), 0, "as it is");
+
+    # The same for the very first sound, and for the first on a device opened again.
+    r = ready_router(100);
+    queued(0);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 2, "a new router begins with silence");
+    assert_eq(msh_stream_avail(the_stream), 200, "before a short sound too");
+    queued(2047);
+    _msh_pump_if_room(r);
+    msh_router_close(r);
+    msh_router_open(r, 0, 0);
+    msh_stream_write(the_stream, dev_pcm, 100);
+    queued(0);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 5, "and so does one with a new device");
+    assert_eq(msh_stream_avail(the_stream), 200, "whatever it played before");
+
+    r = ready_router(1024);
+    queued(0);
+    _msh_pump_if_room(r);
+    dev_reset();
+    queued(2048);
+    also(r, 48000, 2, 2048);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 0, "one empty stream holds the block back");
+    msh_stream_write(the_stream, alloc(4096), 1023);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 0, "one frame short does too");
+    msh_stream_write(the_stream, alloc(4), 1);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 1, "all of them full, it goes out");
+
+    # 1024 frames at 48 kHz span 512 at 24 kHz (one sample each in mono), and the last of
+    # them lies half way to the 513th.
+    r = ready_router(1024);
+    queued(0);
+    _msh_pump_if_room(r);
+    msh_router_remove(r, msh_stream_id(the_stream));
+    var s = also(r, 24000, 1, 512);
+    queued(15359);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 3, "512 frames of 24 kHz mono are too few");
+    msh_stream_write(s, alloc(4), 1);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 4, "513 are a block");
+
+    msh_router_remove(r, msh_stream_id(s));
+    queued(4096);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 4, "with no stream there is a limit too");
+    queued(4095);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 5, "a higher one, so that a new stream has some slack");
+
+    # A short or failed write is no block.
+    dev_say(5, 5);
+    assert_eq(_msh_pump_if_room(r), MISHRAN_ERR_SINK_SHORT, "a block cut short");
+    assert_eq(msh_router_blocks(r), 5, "is not counted");
+    dev_say(6, 0 - 5);
+    msh_router_pump(r);
+    assert_eq(msh_router_blocks(r), 5, "nor one that failed");
+    msh_router_pump(r);
+    assert_eq(msh_router_blocks(r), 6, "the other pump counts its own");
+    queued(0);
+    dev_say(9, 0 - 5);
+    assert_eq(_msh_pump_if_room(r), MISHRAN_ERR_SINK_WRITE, "a device that fails in the silence");
+    assert_eq(dev_at, 10, "is not given the sound");
+
+    # A device opened after this one may have a shorter queue: nothing is carried over.
+    msh_router_close(r);
+    msh_router_open(r, 0, 0);
+    dev_room = 4095;
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 11, "one that takes under four blocks gets no silence first");
+    msh_router_close(r);
+    msh_router_open(r, 0, 0);
+    dev_room = 4096;
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 14, "one that takes just four does");
+    return 0;
+}
+
+fn test_paused(): i64 {
+    test_group("a paused stream is not a late one");
+    var r = ready_router(3000);
+    var s = also(r, 48000, 2, 2048);
+    queued(0);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 3, "two streams play");
+    assert_eq(_msh_stream_late(s, 1024, 48000), 1, "one that stops is late for the next block");
+    assert_eq(_msh_stream_late(the_stream, 1024, 48000), 0, "the other is not");
+    queued(2047);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 4, "which goes out in the end");
+    assert_eq(_msh_stream_late(s, 1024, 48000), 0, "after a block of silence it is paused");
+    assert_eq(_msh_stream_late(the_stream, 1024, 48000), 1, "952 frames are not a block");
+    msh_stream_write(the_stream, alloc(8192), 2048);
+    queued(9000);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 5, "and holds nobody back");
+    msh_stream_write(s, alloc(8), 1);
+    _msh_pump_if_room(r);
+    assert_eq(dev_at, 5, "until it begins again");
+    queued(2047);
+    _msh_pump_if_room(r);
+    assert_eq(msh_stream_avail(s), 0, "its one frame is played");
+    assert_eq(_msh_stream_late(s, 1024, 48000), 1, "and the next ones are late, not paused");
+    return 0;
+}
+
+fn say(fd, m, kind, argc, a, b): i64 {
+    msh_msg_set(m, kind, argc);
+    msh_msg_set_arg(m, 0, a);
+    msh_msg_set_arg(m, 1, b);
+    return msh_send(fd, m);
+}
+# Whether a poll found something to do, which is what keeps msh_server_tick from sleeping.
+# The poll waits a little first, so that what the test sent has arrived.
+fn done_something(sv): i64 {
+    sleep_ms(2);
+    store64(sv + 56, 0);
+    msh_server_poll(sv);
+    return load64(sv + 56);
+}
+fn awake(sv, what): i64 { assert_eq(done_something(sv), 1, what); return 0; }
+fn asleep(sv, what): i64 { assert_eq(done_something(sv), 0, what); return 0; }
+
+fn test_tick(): i64 {
+    test_group("the daemon's round");
+    MSH_TCP_PORT = 17703;
+    var r = ready_router(1024);
+    var sv = msh_server_new(r);
+    if (sv == 0) { assert_skip("no loopback"); return 0; }
+    assert_eq(msh_server_tick(sv), MISHRAN_OK, "with a stream it pumps");
+    assert_eq(heard(1024), 0, "the block goes out");
+    msh_server_tick(sv);
+    assert_eq(naps, 0, "a round that wrote a block does not sleep");
+    dev_say(dev_at, 0 - 5);
+    assert_eq(msh_server_tick(sv), MISHRAN_ERR_SINK_WRITE, "and it says when the device fails");
+
+    msh_router_remove(r, msh_stream_id(the_stream));
+    var writes = dev_at;
+    naps = 0;
+    assert_eq(msh_server_tick(sv), MISHRAN_OK, "without one it only waits");
+    assert_eq(naps, 1, "once");
+    assert_eq(nap_fd, msh_server_lfd(sv), "for a client");
+    assert_eq(nap_ms, 5, "or 5 ms");
+    assert_eq(dev_at, writes, "and writes nothing");
+
+    # A client keeps the server awake for as long as there is something to do for it.
+    var fd = msh_connect();
+    assert_gte(fd, 0, "a client");
+    awake(sv, "accepting it");
+    var m = msh_msg_new();
+    say(fd, m, MSH_GAIN, 1, 256, 0);
+    sleep_ms(2);
+    naps = 0;
+    msh_server_tick(sv);
+    assert_eq(naps, 0, "a round that read a message does not sleep");
+    msh_server_tick(sv);
+    assert_eq(naps, 1, "the next one does");
+    say(fd, m, MSH_HELLO, 2, 48000, 2);
+    awake(sv, "its first message");
+    var id = msh_msg_new();
+    msh_read_msg(fd, id);
+    msh_stream_write(load64(load64(sv + 16) + 8), dev_pcm, 16000);
+    assert_eq(msh_msg_kind(id), MSH_WELCOME, "it is let in");
+    say(fd, m, MSH_WRITE, 1, 4, 0);
+    awake(sv, "the head of a block");
+    asleep(sv, "with half of it missing");
+    msh_write_all(fd, m, 8);
+    awake(sv, "the first half");
+    asleep(sv, "before the second");
+    msh_write_all(fd, m, 8);
+    awake(sv, "and the second");
+    say(fd, m, MSH_WRITE, 1, 1024, 0);
+    msh_write_all(fd, dev_pcm, 4096);
+    awake(sv, "a whole block that has to wait");
+    asleep(sv, "while the ring is full");
+    msh_stream_read(load64(load64(sv + 16) + 8), dev_pcm, 8000);
+    awake(sv, "and its turn");
+    msh_stream_write(load64(load64(sv + 16) + 8), dev_pcm, 7000);
+    var shm = msh_shm_create(4096);
+    say(fd, m, MSH_WRITE_SHM, 2, 1024, shm);
+    awake(sv, "a shared block that has to wait");
+    asleep(sv, "while there is no room for it");
+    msh_stream_read(load64(load64(sv + 16) + 8), dev_pcm, 8000);
+    awake(sv, "and its turn");
+    say(fd, m, MSH_DRAIN, 0, 0, 0);
+    awake(sv, "a request to play out");
+    asleep(sv, "while it plays");
+    msh_stream_read(load64(load64(sv + 16) + 8), dev_pcm, 16000);
+    awake(sv, "and the answer");
+    asleep(sv, "a silent client");
+    sock_close(fd);
+    awake(sv, "its end");
+    asleep(sv, "nobody left");
+    msh_shm_free(shm);
+    msh_server_close(sv);
+    return 0;
+}
+
+# Put a WRITE of `frames` stereo frames into `at`, the samples numbered from `first`.
+# Returns its length.
+fn block(at, frames, first): i64 {
+    store64(at, MSH_WRITE);
+    store64(at + 8, 1);
+    store64(at + 16, frames);
+    var i = 0;
+    while (i < frames * 2) { store16(at + 24 + i * 2, first + i); i = i + 1; }
+    return 24 + frames * 4;
+}
+
+fn test_gather(): i64 {
+    test_group("a client that writes in small pieces");
+    MSH_TCP_PORT = 17704;
+    dev_reset();
+    var r = msh_router_new();
+    msh_router_open(r, 0, 0);
+    var sv = msh_server_new(r);
+    if (sv == 0) { assert_skip("no loopback"); return 0; }
+    var fd = msh_connect();
+    var m = msh_msg_new();
+    say(fd, m, MSH_HELLO, 2, 48000, 2);
+    sleep_ms(2);
+    gaps = 0;
+    msh_server_poll(sv);
+    assert_eq(msh_router_count(r), 1, "a stream");
+    msh_server_tick(sv);
+    assert_eq(gaps, 0, "that has not begun is not waited for");
+    dev_reset();
+
+    # Three pieces are there, the last one comes while the server waits.
+    var buf = alloc(8192);
+    msh_write_all(fd, buf, block(buf, 256, 0));
+    msh_write_all(fd, buf, block(buf, 256, 512));
+    msh_write_all(fd, buf, block(buf, 256, 1024));
+    sleep_ms(2);
+    answer = buf;
+    answer_len = block(buf, 256, 1536);
+    answer_fd = fd;
+    answer_at = 3;
+    msh_server_tick(sv);
+    assert_eq(heard(1024), 0, "all four make one block");
+    assert_eq(gaps, 3, "and the wait ends with the last");
+
+    gaps = 0;
+    answer_at = 0;
+    dev_reset();
+    msh_server_tick(sv);
+    assert_eq(gaps, 20, "nothing more: 20 naps, no longer");
+    assert_eq(dev_frames, 1024, "then a silent block");
+    gaps = 0;
+    msh_server_tick(sv);
+    assert_eq(gaps, 0, "a paused client costs no wait");
+
+    # A client that talks all the time and sends no samples.
+    msh_write_all(fd, buf, block(buf, 10, 1));
+    var i = 1;
+    while (i <= 300) { say(fd, m, MSH_GAIN, 1, 1000 + i, 0); i = i + 1; }
+    sleep_ms(2);
+    dev_reset();
+    msh_server_tick(sv);
+    assert_eq(dev_frames, 1024, "does not stop the sound");
+    assert_eq(msh_stream_gain(load64(load64(sv + 16) + 8)), 1256, "after 256 more messages");
+
+    sock_close(fd);
+    msh_server_close(sv);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_open();
+    test_pump();
+    test_if_room();
+    test_ahead();
+    test_paused();
+    test_tick();
+    test_gather();
+    if (assert_summary() > 0) { return 1; }
+    return 0;
+}
+
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

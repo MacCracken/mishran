@@ -1,0 +1,92 @@
+# tests/tcyr/stream.tcyr — the per-app stream: its ring and its memory.
+
+include "src/lib.cyr"
+
+fn put(buf, i, v): i64 { store16(buf + i * 2, v); return 0; }
+fn at(buf, i): i64 { return msh_sext_s16(load16(buf + i * 2)); }
+
+# Left is always 1 and right always 2. A ring that keeps half a frame swaps them.
+fn test_overfull(): i64 {
+    test_group("writing more than the ring holds");
+    var s = msh_stream_new(48000, 2);
+    var frames = 17000;                       # the ring takes 16383 stereo frames
+    var buf = alloc(frames * 4);
+    var i = 0;
+    while (i < frames) { put(buf, i * 2, 1); put(buf, i * 2 + 1, 2); i = i + 1; }
+    assert_eq(msh_stream_write(s, buf, frames), 16383, "the frames that fit are taken");
+    assert_eq(msh_stream_avail(s), 32766, "and they are whole");
+    assert_eq(msh_stream_write(s, buf, 1), 0, "a full ring takes nothing");
+
+    var out = alloc(frames * 4);
+    assert_eq(msh_stream_read(s, out, 16383), 16383, "all of them come back");
+    assert_eq(msh_stream_write(s, buf, 100), 100, "the ring goes on");
+    assert_eq(msh_stream_read(s, out, 100), 100, "with the next frames");
+    var bad = 0;
+    i = 0;
+    while (i < 100) {
+        if (at(out, i * 2) != 1) { bad = bad + 1; }
+        if (at(out, i * 2 + 1) != 2) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "left is still left");
+    assert_eq(msh_stream_write(s, buf, 0), 0, "no frames, no change");
+    assert_eq(msh_stream_avail(s), 0, "and none in the ring");
+    msh_stream_release(s);
+
+    # In mono the last free place holds a whole frame.
+    s = msh_stream_new(48000, 1);
+    assert_eq(msh_stream_write(s, buf, 16382), 16382, "a mono ring with one frame of room");
+    assert_eq(msh_stream_write(s, buf, 5), 1, "takes one more");
+    assert_eq(msh_stream_avail(s), 16383, "and is full");
+    assert_eq(msh_stream_write(s, buf, 1), 0, "to the last frame");
+    msh_stream_release(s);
+    return 0;
+}
+
+fn test_channels(): i64 {
+    test_group("a stream without channels");
+    assert_eq(msh_stream_new(48000, 0 - 1), 0, "a negative count is refused");
+    var s = msh_stream_new(48000, 0);
+    var buf = alloc(16);
+    assert_eq(msh_stream_write(s, buf, 4), 0, "none can hold no frame");
+    assert_eq(msh_stream_read(s, buf, 4), 0, "and gives none");
+    msh_stream_release(s);
+    return 0;
+}
+
+# In poison mode the allocator counts the blocks that are out.
+fn test_release(): i64 {
+    test_group("giving a stream back");
+    fl_poison_enable();
+    var before = fl_live_count();
+    var s = msh_stream_new(44100, 2);
+    assert_eq(fl_live_count(), before + 2, "a stream is two blocks");
+    assert_eq(msh_stream_release(s), 0, "released");
+    assert_eq(fl_live_count(), before, "both come back");
+    assert_eq(msh_stream_release(0), 0, "no stream, nothing to release");
+
+    # The first block is served and the ring is not: the struct must come back.
+    fl_fail_after(1);
+    s = msh_stream_new(44100, 2);
+    fl_fail_after(0 - 1);
+    assert_eq(s, 0, "no memory for the ring is no stream");
+    assert_eq(fl_live_count(), before, "and nothing is left behind");
+    fl_fail_after(0);
+    assert_eq(msh_stream_new(44100, 2), 0, "no memory at all");
+    fl_fail_after(0 - 1);
+    assert_eq(fl_poison_violations(), 0, "no block was written outside its bounds");
+    fl_poison_disable();
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_overfull();
+    test_channels();
+    test_release();
+    if (assert_summary() > 0) { return 1; }
+    return 0;
+}
+
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

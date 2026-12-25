@@ -13,7 +13,7 @@ include "src/lib.cyr"
 
 enum PlCfg { PL_TICKS = 200; PL_FRAMES = 1024; PL_CH = 2; }
 
-fn pl_say(s) { syscall(1, 1, s, strlen(s)); return 0; }
+fn pl_say(s) { sys_write(1, s, strlen(s)); return 0; }
 
 fn main(): i64 {
     var r = msh_router_new();
@@ -49,3 +49,6 @@ fn main(): i64 {
     pl_say("pumpleak_test: PASS (0 bytes growth across 200 pump mix ticks)\n");
     return 0;
 }
+
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

@@ -1,34 +1,18 @@
-# programs/mishduplex.cyr — the mishran TWO-PROC audio proof PRIMARY (server side).
+# programs/mishduplex.cyr — two processes, one mixer: the SERVER side.
 #
-# ⛔ THE TRANSPORT THIS PROGRAM PROVES IS RETIRED (2026-08-03), AND ITS agnos GREEN WAS FALSE.
-# The "non-silent captured wav" below came from `mishran-duplex-audio-smoke.sh` running under the
-# `MISHRAN_DUPLEX_SELFTEST` kernel hook, which assigned `net_ip = 0x7F000001` — the only reason a
-# loopback TCP connect could match its 4-tuple on agnos. Hook and smoke are DELETED. The
-# two-proc / cooperative-yield finding may survive; the claim that it was proven over TCP on agnos
-# does not, and must be re-established on the agnos socket (`anu`) — agnos
-# `docs/development/planning/ipc.md` §9/§10.
-# ⛔ "the PROVEN desktop topology" below is likewise retracted: the aethersafha↔puka bind-then-spawn
-# topology was only ever demonstrated under the same class of kernel selftest hook
-# (`AETHERSAFHA_SETU_SELFTEST`). It is a hypothesis, not a proof.
+# Binds loopback:7701 and opens the vani sink (the same msh_server / msh_router code as
+# the mishrand daemon), THEN spawns /bin/mishclient, so the client's connect lands on a
+# socket that is already listening. After that it runs the daemon's own round
+# (msh_server_tick) until the client has come and gone.
 #
-# Mirrors the (⛔ unproven) desktop topology (the aethersafha compositor binds :7700, then
-# spawn_path's puka): the SERVER binds FIRST, THEN spawns the client, so the client's
-# connect lands on an already-listening socket. A loopback connect completes in-kernel
-# once the listener is bound; the reverse (client spawns server, then connects) can't,
-# because the client's blocking sock_connect #47 holds preemption off and starves the
-# unbound server (agnos-blocking-syscall-yield-fix).
-#
-# Binds loopback:7701 + opens the vani sink (the REAL msh_server / msh_router
-# machinery — same as the mishrand daemon), spawn_path's /bin/mishclient, then runs
-# the service+pump loop: msh_server_poll (accept + drain client PCM into rings) +
-# msh_router_pump (the cooperative, non-blocking mix -> vani write). The client
-# streams a tone; we mix it down to the sovereign audio output. Two concurrent ring-3
-# procs interleaving over TCP — the case that DEADLOCKED before the sched_yield #44
-# fix. A non-silent captured wav = both procs got CPU, no deadlock, no starvation.
+# The runs once cited as proof of this pair were rigged by a kernel hook and are
+# retracted: see the notice at the top of CHANGELOG.md.
 #
 # Build:  cyrius build --agnos programs/mishduplex.cyr build/mishduplex-agnos
 
 include "src/lib.cyr"
+
+enum DxCfg { DX_WAIT_ROUNDS = 4000; }    # 20 s
 
 fn dx_say(s): i64 { return sys_write(1, s, strlen(s)); }
 
@@ -67,36 +51,29 @@ fn main(): i64 {
     if (pid < 0) { dx_say("mishduplex: spawn mishclient FAILED\n"); return 3; }
     dx_say("mishduplex: spawned mishclient\n");
 
-    # Service + pump loop. Accept + drain the client, mix to vani. sched_yield each
-    # tick so the client proc gets CPU to stream. Exit once the client has connected
-    # and then finished (BYE -> stream count back to 0); a large safety cap bounds the
-    # run if the client never shows (so the smoke terminates cleanly, vs the forever
-    # mishrand daemon).
+    # Ends when the client has connected and gone again, or after DX_WAIT_ROUNDS rounds
+    # without one (a round with nobody there sleeps MSH_IDLE_MS).
     var seen = 0;
-    var ticks = 0;
-    var pumps = 0;
-    while (ticks < 400000) {
-        msh_server_poll(server);
-        var cnt = msh_router_count(router);
-        if (cnt > 0) {
-            seen = 1;
-            if (msh_router_pump_nb(router) == MISHRAN_OK) { pumps = pumps + 1; }
+    var waited = 0;
+    var failed = 0;
+    var running = 1;
+    while (running == 1) {
+        if (msh_server_tick(server) != MISHRAN_OK) { failed = failed + 1; }
+        if (msh_router_count(router) > 0) { seen = 1; }
+        else {
+            waited = waited + 1;
+            if (seen == 1) { running = 0; }
+            if (waited >= DX_WAIT_ROUNDS) { running = 0; }
         }
-        else { if (seen == 1) { ticks = 400000; } }   # client done -> break
-        # heartbeat: every 40000 ticks show progress (diagnostic).
-        if ((ticks - (ticks / 40000) * 40000) == 0) {
-            dx_say("mishduplex: tick "); dx_sayn(ticks);
-            dx_say(" cnt "); dx_sayn(cnt);
-            dx_say(" pumps "); dx_sayn(pumps); dx_say("\n");
-        }
-        sys_sched_yield();
-        ticks = ticks + 1;
     }
-    dx_say("mishduplex: loop end pumps "); dx_sayn(pumps); dx_say("\n");
+    if (seen == 0) { dx_say("mishduplex: no client came\n"); }
+    dx_say("mishduplex: failed rounds "); dx_sayn(failed); dx_say("\n");
 
     msh_server_close(server);
     msh_router_close(router);
     dx_say("mishduplex: done\n");
+    if (seen == 0) { return 4; }
+    if (failed > 0) { return 5; }
     return 0;
 }
 

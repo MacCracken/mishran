@@ -43,13 +43,13 @@ fn main(): i64 {
 
     if (fails == 0) {
         var ok = "mishran resample_probe: PASS (upsample + downsample + mix rate-reconcile)\n";
-        syscall(1, 1, ok, strlen(ok));
+        sys_write(1, ok, strlen(ok));
         return 0;
     }
     var bad = "mishran resample_probe: FAIL\n";
-    syscall(1, 1, bad, strlen(bad));
+    sys_write(1, bad, strlen(bad));
     return 1;
 }
 
-var rc = main();
-syscall(60, rc);
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

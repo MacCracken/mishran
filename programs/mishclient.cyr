@@ -1,22 +1,12 @@
-# programs/mishclient.cyr — the mishran two-proc audio CLIENT (secondary proc).
+# programs/mishclient.cyr — two processes, one mixer: the CLIENT side.
 #
-# ⛔ THE TRANSPORT THIS PROGRAM EXERCISES IS RETIRED (2026-08-03) and every agnos green attached
-# to it was a FALSE GREEN produced by the `MISHRAN_DUPLEX_SELFTEST` kernel hook's
-# `net_ip = 0x7F000001` assignment. Hook and smoke are deleted. Replacement: the agnos socket
-# (`anu`) — agnos `docs/development/planning/ipc.md` §9/§10.
+# Spawned by /bin/mishduplex after it has bound loopback:7701 and opened the vani sink.
+# Connects (msh_client_connect), streams a synthesized square-wave tone
+# (msh_client_write), waits for it to play out (msh_client_drain) and exits. Each write
+# waits until the server has taken the block before, so the server's ring sets the pace.
 #
-# Spawned by /bin/mishduplex (the server primary) AFTER it has bound loopback:7701
-# + opened the vani sink — the (⛔ unproven, see above) desktop ordering (aethersafha binds, then
-# spawn_path's puka). Because the server is already listening, a blocking
-# sock_connect #47 completes in-kernel (the loopback handshake lands in the
-# listener's accept queue without the server proc running); a client-spawns-server
-# ordering can't, since the client's preempt-held connect starves the unbound server.
-#
-# Connects (msh_client_connect), then streams a synthesized square-wave tone
-# (msh_client_write). Each write may yield mid-send when its window is full, so the
-# server runs to drain + pump — the cooperative dance (sched_yield #44) that replaces
-# the old preempt-off sleep_ms block that deadlocked the two procs
-# (agnos-blocking-syscall-yield-fix). Exits when the tone is done.
+# The runs once cited as proof of this pair were rigged by a kernel hook and are
+# retracted: see the notice at the top of CHANGELOG.md.
 #
 # Build:  cyrius build --agnos programs/mishclient.cyr build/mishclient-agnos
 
@@ -27,31 +17,14 @@ enum McCfg {
     MC_AMP   = 6000;    # single stream ~-14 dBFS, square RMS ~= amp (strong, volume-safe)
     MC_CH    = 2;
     # 1024 frames/chunk = 4096 payload bytes — DELIBERATELY ABOVE the ~2 KB agnos TCP
-    # loopback recv window. That was impossible on the old inline-WRITE path (a
-    # sock_send #48 that big would block preempt-held waiting for the peer to drain,
-    # starving the server); msh_client_write now moves the PCM over a shared buffer
-    # (MSH_WRITE_SHM) and only the tiny control message rides TCP, so the block size
-    # is bounded by the shm buffer, not the window. Each write cooperatively waits for
-    # the server's MSH_ACK before reusing the buffer (real-time pacing); the extra
-    # sched_yield below just donates a slice so the daemon pumps between blocks.
+    # loopback recv window. The PCM goes over a shared buffer (MSH_WRITE_SHM) and only the
+    # tiny control message rides TCP, so the block size is bounded by the shm buffer, not
+    # the window. Each write waits for the server's MSH_ACK before reusing the buffer.
     MC_CHUNK = 1024;
     MC_TICKS = 72;      # ~1.5 s (72 * 1024 = 73728 frames at 48 kHz)
 }
 
 fn mc_puts(s): i64 { return sys_write(1, s, strlen(s)); }
-
-# print a non-negative integer to stdout (diagnostic).
-fn _mc_sayn(n): i64 {
-    if (n == 0) { return sys_write(1, "0", 1); }
-    var tmp = alloc(24);
-    var i = 0;
-    var v = n;
-    while (v > 0) { store8(tmp + i, 48 + (v - (v / 10) * 10)); i = i + 1; v = v / 10; }
-    var out = alloc(24);
-    var j = 0;
-    while (j < i) { store8(out + j, load8(tmp + (i - 1 - j))); j = j + 1; }
-    return sys_write(1, out, i);
-}
 
 # Fill `frames` stereo S16 frames of a `freq` Hz square (amplitude `amp`), continuing
 # from `phase`; returns the new phase. Integer modulo (no %): p - (p/period)*period.
@@ -78,8 +51,7 @@ fn main(): i64 {
     mc_puts("mishclient: connecting to mishduplex server (loopback:7701)\n");
 
     # The server binds BEFORE spawning us, so connect should succeed immediately; a
-    # few yield-retries cover any startup skew (yield, NOT sleep_ms — a preempt-off
-    # sleep here would starve the server we need to run).
+    # few yield-retries cover any startup skew.
     var c = 0;
     var waiting = 1;
     var tries = 0;
@@ -97,22 +69,22 @@ fn main(): i64 {
     msh_client_gain(c, 256);                       # unity — the server's mixer applies gain
     mc_puts("mishclient: gain set, streaming\n");
 
-    # Stream a 440 Hz square in MC_CHUNK-frame blocks. Each msh_client_write may yield
-    # mid-send when its window is full, letting the server drain + pump — cooperative.
+    # Stream a 440 Hz square in MC_CHUNK-frame blocks. Nothing is printed in this loop: a
+    # line on the agnos console can take longer than the server has sound queued, and then
+    # the hole in the tone is this program's own.
     var buf = alloc(MC_CHUNK * MC_CH * 2);
     var phase = 0;
     var t = 0;
+    var failed = 0;
     while (t < MC_TICKS) {
         phase = mc_square(buf, MC_CHUNK, 440, MC_AMP, phase);
-        if (msh_client_write(c, buf, MC_CHUNK) < 0) { mc_puts("mishclient: stream write FAILED\n"); t = MC_TICKS; }
-        else {
-            if ((t - (t / 48) * 48) == 0) { mc_puts("mishclient: block "); _mc_sayn(t); mc_puts("\n"); }
-            sys_sched_yield();     # pace: let the server drain this chunk before the next send
-            t = t + 1;
-        }
+        if (msh_client_write(c, buf, MC_CHUNK) < 0) { failed = 1; t = MC_TICKS; }
+        else { t = t + 1; }
     }
 
+    if (msh_client_drain(c) < 0) { failed = 1; }
     msh_client_close(c);
+    if (failed == 1) { mc_puts("mishclient: the server went away\n"); return 3; }
     mc_puts("mishclient: streamed tone -> done\n");
     return 0;
 }

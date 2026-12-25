@@ -10,9 +10,9 @@ include "src/lib.cyr"
 fn main(): i64 {
     alloc_init();
     var banner = "mishran smoke: lib.cyr linked clean\n";
-    syscall(1, 1, banner, strlen(banner));
+    sys_write(1, banner, strlen(banner));
     return 0;
 }
 
-var exit_code = main();
-syscall(60, exit_code);
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

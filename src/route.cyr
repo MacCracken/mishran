@@ -5,27 +5,35 @@
 # writer, and every app's MshStream fans in behind it via msh_mix.
 #
 # Lifecycle:
-#   msh_router_new()            — allocate a router (sink not yet open)
+#   msh_router_new()            — allocate a router (no sink open)
 #   msh_router_add(r, stream)   — register an app stream, assign an id
 #   msh_router_remove(r, id)    — drop a stream by id
-#   msh_router_pump(r)          — pull each stream → msh_mix → push to sink
+#   msh_router_open(r, card, device) — open and configure the vani sink
+#   msh_router_pump(r)          — pull each stream → msh_mix_ws → push to the sink
+#   msh_router_close(r)         — drain and close the sink
 #
-# The pump loop is what runs on the router's own thread once the real vani
-# sink is wired; at scaffold stage it mixes into an internal buffer and
-# stops short of the device write.
+# Nothing here starts a thread: the caller's loop calls the pump, and a daemon that also
+# serves clients calls it between polls (msh_server_tick). A pump on a thread of its own
+# is not possible on agnos at this pin: the kernel has threads since 1.58.0, but this
+# toolchain's lib/thread.cyr still runs a thread's body inside thread_create there.
 
-# Max registered streams for the scaffold (fixed table; grows to a vec later).
 enum MshRouterCap {
-    MSH_MAX_STREAMS = 32;
+    MSH_MAX_STREAMS = 32;     # the table is fixed
     MSH_PUMP_FRAMES = 1024;   # frames mixed per pump tick
     # Budget of NO-PROGRESS sink-write attempts per pump tick (a zero-frame
     # write or an XRUN re-prepare). Attempts that accept frames are free, so a
     # slow-but-draining sink is never failed; only a stalled one is.
     MSH_PUMP_WRITE_TRIES = 16;
+    # What msh_router_pump_nb keeps queued on the device when the streams do not fill it,
+    # in frames. AHEAD is for a router without streams, so that a new one starts with
+    # some slack. LEAST, 43 ms at 48 kHz, is for one with a stream that is late, and a
+    # sound that begins after silence begins with at least that much of it queued.
+    MSH_PUMP_AHEAD = 4096;
+    MSH_PUMP_LEAST = 2048;
 }
 
 # ----------------------------------------------------------------
-# MshRouter struct layout (80 bytes):
+# MshRouter struct layout (96 bytes):
 #   +0:  sink       — vani sink handle (0 = no sink open yet)
 #   +8:  streams    — ptr to array of MSH_MAX_STREAMS stream ptrs (8 each)
 #   +16: count      — number of registered streams
@@ -35,37 +43,21 @@ enum MshRouterCap {
 #   +48: master     — master output volume, Q8 (256 = unity, 0 = mute)
 #   +56: mixbuf     — router-owned mixdown buffer  (MSH_PUMP_FRAMES * ch samples)
 #   +64: mixscratch — router-owned per-stream pull (MSH_PUMP_FRAMES * ch samples)
-#   +72: inbuf      — router-owned resample pull   (_msh_inbuf_frames() * ch samples)
+#   +72: room_max   — the most room the open sink ever reported (msh_router_pump_nb)
+#   +80: blocks     — whole blocks the sink has taken, both pumps together
+#   +88: quiet      — 1 = no stream had a sample for the last block (msh_router_pump_nb)
 #
-# ⚠ GREW FROM 56 TO 80 BYTES IN 0.5.6. The last three are the repair for the pump's
-# per-tick allocation: mixbuf came from an alloc() inside msh_router_pump and the other
-# two from allocs inside msh_mix, on every tick, against a stdlib allocator that has NO
-# free(). At MSH_PUMP_FRAMES=1024 and 48 kHz that is ~47 permanently-retained buffers a
-# second — the daemon grew without bound for as long as it played audio. They are now
-# allocated ONCE here and reused, which is the same discipline msh_server_new already
-# applied to the serving half. Nothing outside this file should depend on the layout:
-# every field is reached through an accessor, and the in-tree consumers (jalwa included)
-# only ever call the msh_router_* API.
+# mixbuf and mixscratch are the pump's whole working set, allocated ONCE here and reused on every
+# tick: the stdlib's alloc() has no free(), so a buffer taken per tick is never given back
+# (that was the pump's leak through 0.5.5). Nothing outside this file should depend on the
+# layout: every field is reached through an accessor, and the in-tree consumers (jalwa
+# included) only ever call the msh_router_* API.
 # ----------------------------------------------------------------
-
-# Worst-case resample pull, in FRAMES, for one pump tick at `sink_rate`.
-#
-# msh_mix pulls (frames * stream_rate) / sink_rate source frames to produce `frames`
-# output frames, so the largest pull comes from the highest stream rate the server
-# will accept — MSH_MAX_RATE, enforced at HELLO (see stream.cyr's MshFormatBounds).
-# That validation is what makes this bound STATIC and therefore pre-allocatable; if
-# the accepted rate band ever widens, this grows with it automatically.
-fn _msh_inbuf_frames(sink_rate): i64 {
-    if (sink_rate < 1) { return MSH_PUMP_FRAMES; }
-    var f = (MSH_PUMP_FRAMES * MSH_MAX_RATE) / sink_rate;
-    if (f < MSH_PUMP_FRAMES) { f = MSH_PUMP_FRAMES; }
-    return f;
-}
 
 # Allocate a router with an empty stream table and no sink.
 # Returns a MshRouter ptr, or 0 on allocation failure.
 fn msh_router_new(): i64 {
-    var r = alloc(80);
+    var r = alloc(96);
     if (r == 0) { return 0; }
     var tbl = alloc(MSH_MAX_STREAMS * 8);
     if (tbl == 0) { return 0; }
@@ -81,22 +73,21 @@ fn msh_router_new(): i64 {
     store64(r + 32, 2);          # channels — stereo
     store64(r + 40, 48000);      # rate
     store64(r + 48, 256);        # master output gain — Q8 unity
+    store64(r + 72, 0);          # room_max
+    store64(r + 80, 0);          # blocks
+    store64(r + 88, 1);          # quiet
 
     # The pump's whole working set, allocated ONCE. Sized from the router's own
-    # geometry (set just above) and from the HELLO-enforced rate ceiling, so no wire
-    # value can ever demand a bigger one — that is what makes pre-allocation sound.
-    # Three DISTINCT allocations rather than one carved block: an overrun of any of
-    # them must not silently land in a live neighbour.
+    # geometry (set just above), so no wire value can ever demand a bigger one — that is
+    # what makes pre-allocation sound. Two DISTINCT allocations rather than one carved
+    # block: an overrun of one must not silently land in the other.
     var blk = MSH_PUMP_FRAMES * 2 * 2;                       # frames * stereo * 2 B
     var mixbuf = alloc(blk);
     if (mixbuf == 0) { return 0; }
     var mixscratch = alloc(blk);
     if (mixscratch == 0) { return 0; }
-    var inbuf = alloc(_msh_inbuf_frames(48000) * 2 * 2);
-    if (inbuf == 0) { return 0; }
     store64(r + 56, mixbuf);
     store64(r + 64, mixscratch);
-    store64(r + 72, inbuf);
     return r;
 }
 
@@ -106,6 +97,8 @@ fn msh_router_streams(r): i64   { return load64(r + 8); }
 fn msh_router_count(r): i64     { return load64(r + 16); }
 fn msh_router_channels(r): i64  { return load64(r + 32); }
 fn msh_router_rate(r): i64      { return load64(r + 40); }
+# Whole blocks of MSH_PUMP_FRAMES frames the sink has taken since the router was made.
+fn msh_router_blocks(r): i64    { return load64(r + 80); }
 
 # Master output volume, Q8 fixed-point (256 = unity, 128 = -6 dB, 0 = mute).
 # Applied to the mixed block in msh_router_pump just before the sink write.
@@ -130,6 +123,8 @@ fn msh_router_open(r, card, device): i64 {
     }
     audio_prepare(dev);
     store64(r + 0, dev);
+    store64(r + 72, 0);          # another device may have another queue
+    store64(r + 88, 1);
     return MISHRAN_OK;
 }
 
@@ -165,7 +160,8 @@ fn msh_router_add(r, stream): i64 {
 }
 
 # Remove a stream by id. Returns MISHRAN_OK, or MISHRAN_ERR_NO_STREAM if the
-# id was not registered.
+# id was not registered. The stream itself stays the caller's: msh_stream_release gives
+# its memory back.
 fn msh_router_remove(r, id): i64 {
     var tbl = load64(r + 8);
     var i = 0;
@@ -197,9 +193,7 @@ fn msh_router_mixtick(r): i64 {
     if (ch < 1) { return MISHRAN_ERR_FORMAT; }
     var total = MSH_PUMP_FRAMES * ch;
     var rc = msh_mix_ws(load64(r + 8), MSH_MAX_STREAMS, load64(r + 56),
-      MSH_PUMP_FRAMES, load64(r + 40), ch,
-      load64(r + 64), load64(r + 72),
-      _msh_inbuf_frames(load64(r + 40)));
+      MSH_PUMP_FRAMES, load64(r + 40), ch, load64(r + 64), 0, 0);
     if (rc != MISHRAN_OK) { return rc; }
     # Apply the master output level to the mixed block (Q8; no-op at unity).
     msh_apply_gain(load64(r + 56), total, load64(r + 48));
@@ -211,16 +205,12 @@ fn msh_router_mixtick(r): i64 {
 # MISHRAN_ERR_NO_SINK so the caller knows the block was mixed but not emitted.
 # Returns MISHRAN_OK on a clean mix + write, or an error code.
 #
-# BLOCKING: the sink write blocks until the DAC can take the block, so a SINGLE-PROC
-# feed+pump loop (e.g. mishtone) is PACED to real time by this call. A multi-proc
-# daemon serving concurrent client procs must use msh_router_pump_nb instead — a
-# blocking write there holds the CPU with preemption disabled and starves the client
-# (the kernel can't preempt a blocking syscall — agnos-blocking-syscall-yield-fix).
-# TODO(v0.2): run this loop on the router's own thread; reuse a router-owned
-#       mixbuf instead of the per-tick alloc below.
+# BLOCKING: the sink write waits until the device can take the block, so a loop that
+# feeds its own streams and pumps (mishtone) is PACED to real time by this call. A daemon
+# that serves other processes between pumps uses msh_router_pump_nb instead: while it
+# waits here nobody reads its clients' sockets.
 fn msh_router_pump(r): i64 {
     var ch = load64(r + 32);
-    var total = MSH_PUMP_FRAMES * ch;
     var rc = msh_router_mixtick(r);
     if (rc != MISHRAN_OK) { return rc; }
     var mixbuf = load64(r + 56);
@@ -231,9 +221,9 @@ fn msh_router_pump(r): i64 {
     # (the doom/dhvani idiom, since the core audio_* shim leaves XRUN recovery to
     # the caller).
     #
-    # We must drain the WHOLE block here: msh_mix above already CONSUMED these
-    # frames out of every stream ring, and mixbuf is a per-tick allocation that is
-    # never revisited, so anything we don't hand the device is destroyed. vani hit
+    # We must drain the WHOLE block here: the mix above already CONSUMED these
+    # frames out of every stream ring, and the next tick overwrites mixbuf, so
+    # anything we don't hand the device is destroyed. vani hit
     # this same bug shape in vani_play_from_ring and fixed it at 1.2.0 ("destroyed
     # audio on any short write"); upstream could peek-then-consume against the
     # caller's ring, but a mixdown has no ring to un-consume — so mishran's policy
@@ -261,42 +251,121 @@ fn msh_router_pump(r): i64 {
         }
         done = done + w;
     }
+    store64(r + 80, load64(r + 80) + 1);
     return MISHRAN_OK;
 }
 
-# Cooperative, NON-blocking pump for a MULTI-PROC daemon (mishrand / mishduplex) that
-# services concurrent client procs. On agnos: emit a block ONLY when the DAC ring has
-# room for a WHOLE block (audio_avail #69); otherwise return WITHOUT mixing, so the
-# stream data stays buffered and the daemon loop can go back to msh_server_poll +
-# sched_yield. This is the crux of multi-proc audio: a blocking audio_write — or a
-# loop-until-whole-block write — would HOG the pump, stop draining the concurrent
-# client, and starve the mix into silence (the kernel can't preempt a blocking syscall:
-# the shared per-CPU syscall kstack, the serial-kstack invariant —
-# agnos-blocking-syscall-yield-fix). We write at most one block per call, DAC-paced, so
-# the daemon stays responsive and the procs interleave; the DAC IRQ draining the ring
-# paces us. On Linux (real preemption) this delegates to the blocking pump.
+# 1 when a registered stream is late for the next block (_msh_stream_late).
+fn _msh_streams_late(r): i64 {
+    var tbl = load64(r + 8);
+    var i = 0;
+    while (i < MSH_MAX_STREAMS) {
+        var s = load64(tbl + i * 8);
+        if (s != 0) {
+            if (_msh_stream_late(s, MSH_PUMP_FRAMES, load64(r + 40)) == 1) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# What the streams have for the next block: 0 when none has a sample, 1 when one has but
+# some stream is late, 2 when none is.
+fn _msh_streams_ready(r): i64 {
+    var tbl = load64(r + 8);
+    var i = 0;
+    while (i < MSH_MAX_STREAMS) {
+        var s = load64(tbl + i * 8);
+        if (s != 0) {
+            if (msh_stream_avail(s) > 0) { return 2 - _msh_streams_late(r); }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# NON-blocking pump for a daemon that serves other processes (mishrand / mishduplex). On
+# agnos it emits a block ONLY when the DAC ring has room for a WHOLE one (audio_avail,
+# snd_avail #69); otherwise it returns WITHOUT mixing, so the stream data stays buffered
+# and the daemon goes back to its clients. At most one mixed block goes out per call, and the
+# DAC draining its ring sets the pace. On every other target this is the blocking pump.
+#
+# On agnos the device plays its ring round and round, so with nothing new in it the last
+# third of a second is heard again and again. Silence therefore has to be written, but not
+# early: silence queued while a client is a moment late is a hole in its sound. So a block
+# for which some stream is late goes out only when the queue is down to MSH_PUMP_LEAST.
+# Call this with no stream registered too, or the end of the last one keeps playing. It
+# keeps MSH_PUMP_AHEAD queued then.
+#
+# A sound that begins after silence, or after the device has run dry, gets the queue
+# filled up to MSH_PUMP_LEAST with silence first. Its first block would otherwise go onto
+# an almost empty queue, and the second, a fraction of a millisecond behind, would
+# already be late. If the first block itself is still arriving when the device needs one,
+# it gets silence too, once, and the sound begins whole a block later. A sound in progress
+# never gets silence put into it this way.
+#
+# A sink that reports an error instead of its free space (audio_avail < 0) is
+# MISHRAN_ERR_SINK_WRITE. Through 0.5.8 that answer was read as "no room yet", so a dead
+# sink stopped all sound and every tick still returned MISHRAN_OK.
 fn msh_router_pump_nb(r): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    var sink = load64(r + 0);
-    if (sink == 0) { return MISHRAN_ERR_NO_SINK; }
-    if (audio_avail(sink) < MSH_PUMP_FRAMES) { return MISHRAN_OK; }   # no room yet -> next tick
-    var rc = msh_router_mixtick(r);
-    if (rc != MISHRAN_OK) { return rc; }
-    var mixbuf = load64(r + 56);
-    var wn = audio_write_nb(sink, mixbuf, MSH_PUMP_FRAMES);   # room was checked -> full block fits
-    if (wn < 0) { return MISHRAN_ERR_SINK_WRITE; }
-    # A SHORT write here is anomalous — audio_avail said a whole block fit, and the
-    # DAC IRQ only ever frees more room (the router is the single hardware writer,
-    # so nothing else consumes it). But msh_mix already consumed these frames and
-    # this pump must NOT loop to drain the rest: a loop-until-whole-block write is
-    # exactly what would hog the pump and starve the concurrent client proc (see the
-    # header above). So we report the loss instead of retrying it — same policy as
-    # the blocking pump, minus the retries it can afford.
-    if (wn < MSH_PUMP_FRAMES) { return MISHRAN_ERR_SINK_SHORT; }
-    return MISHRAN_OK;
+    return _msh_pump_if_room(r);
     #else
     return msh_router_pump(r);
     #endif
+}
+
+# msh_router_pump_nb's agnos body. It compiles on every target so that a host test can
+# drive it over a stand-in sink (tests/tcyr/sink.tcyr).
+fn _msh_pump_if_room(r): i64 {
+    var sink = load64(r + 0);
+    if (sink == 0) { return MISHRAN_ERR_NO_SINK; }
+    var room = audio_avail(sink);
+    if (room < 0) { return MISHRAN_ERR_SINK_WRITE; }
+    if (room < MSH_PUMP_FRAMES) { return MISHRAN_OK; }   # no room yet -> next tick
+    # The queue's length is not to be had from the sink, so it is reckoned from the most
+    # room seen. That is too short until the queue has run empty once, never too long.
+    if (room > load64(r + 72)) { store64(r + 72, room); }
+    var queued = load64(r + 72) - room;
+    var ready = _msh_streams_ready(r);
+    var rc = MISHRAN_OK;
+    var fill = load64(r + 88);
+    if (queued == 0) { if (ready == 2) { fill = 1; } }
+    # The silence and a block after it are at most four blocks. A shorter queue does without.
+    if (load64(r + 72) < MSH_PUMP_FRAMES * 4) { fill = 0; }
+    if (fill == 1) {
+        memset(load64(r + 56), 0, MSH_PUMP_FRAMES * load64(r + 32) * 2);
+        while (queued < MSH_PUMP_LEAST) {
+            rc = _msh_put_nb(r);
+            if (rc != MISHRAN_OK) { return rc; }
+            queued = queued + MSH_PUMP_FRAMES;
+            # The sound has begun, and this was its wait. From here on a stream with too
+            # little for a block is late, and is played as it is.
+            if (ready > 0) { store64(r + 88, 0); }
+        }
+    }
+    var keep = MSH_PUMP_AHEAD;
+    if (load64(r + 16) > 0) { keep = MSH_PUMP_LEAST; }
+    if (queued >= keep) { if (ready < 2) { return MISHRAN_OK; } }
+    rc = msh_router_mixtick(r);
+    if (rc != MISHRAN_OK) { return rc; }
+    store64(r + 88, ready == 0);
+    return _msh_put_nb(r);
+}
+
+# Hand the block in mixbuf to a sink that has room for it, without waiting.
+#
+# A SHORT write here is anomalous — audio_avail said a whole block fit, and the
+# DAC IRQ only ever frees more room (the router is the single hardware writer,
+# so nothing else consumes it). The mix already consumed these frames, and looping
+# until the rest is taken would keep the daemon from its clients, so the loss is
+# reported instead of retried.
+fn _msh_put_nb(r): i64 {
+    var wn = audio_write_nb(load64(r + 0), load64(r + 56), MSH_PUMP_FRAMES);
+    if (wn < 0) { return MISHRAN_ERR_SINK_WRITE; }
+    if (wn < MSH_PUMP_FRAMES) { return MISHRAN_ERR_SINK_SHORT; }
+    store64(r + 80, load64(r + 80) + 1);
+    return MISHRAN_OK;
 }
 
 # Drain and close the vani sink, releasing the single hardware writer. Safe to

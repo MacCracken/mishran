@@ -1,0 +1,343 @@
+# tests/tcyr/mix.tcyr — what comes out of the mixer and the resampler, sample by sample.
+#
+# The expected values are arithmetic, not recordings: a sum is the sum of its inputs, and
+# linear interpolation of a straight line lands on that line.
+
+include "src/lib.cyr"
+
+fn put(buf, i, v): i64 { store16(buf + i * 2, v); return 0; }
+fn at(buf, i): i64 { return msh_sext_s16(load16(buf + i * 2)); }
+
+# A stream at the given format holding `n` samples of the value `v`.
+fn flat_stream(rate, ch, frames, v): i64 {
+    var s = msh_stream_new(rate, ch);
+    var buf = alloc(frames * ch * 2);
+    var i = 0;
+    while (i < frames * ch) { put(buf, i, v); i = i + 1; }
+    msh_stream_write(s, buf, frames);
+    return s;
+}
+
+# How many of the `n` samples in `buf` are not `v`.
+fn differ(buf, n, v): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < n) { if (at(buf, i) != v) { bad = bad + 1; } i = i + 1; }
+    return bad;
+}
+
+# Mix three mono streams of constant values and return the first output sample, after
+# checking that all 8 are the same.
+fn mix3(a, b, c): i64 {
+    var tbl: i64[3];
+    store64(&tbl, flat_stream(48000, 1, 8, a));
+    store64(&tbl + 8, flat_stream(48000, 1, 8, b));
+    store64(&tbl + 16, flat_stream(48000, 1, 8, c));
+    var out = alloc(16);
+    msh_mix(&tbl, 3, out, 8, 48000, 1);
+    var first = at(out, 0);
+    assert_eq(differ(out, 8, first), 0, "every frame of a constant mix is the same");
+    return first;
+}
+
+fn test_sum(): i64 {
+    test_group("the sum is clamped once, after the last stream");
+    assert_eq(mix3(20000, 20000, 0 - 25000), 15000, "20000 + 20000 - 25000");
+    assert_eq(mix3(20000, 0 - 25000, 20000), 15000, "the same three in another order");
+    assert_eq(mix3(0 - 25000, 20000, 20000), 15000, "and in the third order");
+    assert_eq(mix3(0 - 20000, 0 - 20000, 25000), 0 - 15000, "the negative rail");
+    assert_eq(mix3(20000, 20000, 20000), 32767, "a sum over the range stops at the top");
+    assert_eq(mix3(0 - 20000, 0 - 20000, 0 - 20000), 0 - 32768, "and at the bottom");
+    return 0;
+}
+
+fn test_gain(): i64 {
+    test_group("gain");
+    # Half of 3 is 1.5, twice, which is 3. Rounding each stream down first gives 2.
+    var tbl: i64[2];
+    var a = flat_stream(48000, 1, 4, 3);
+    var b = flat_stream(48000, 1, 4, 3);
+    msh_stream_set_gain(a, 128);
+    msh_stream_set_gain(b, 128);
+    store64(&tbl, a);
+    store64(&tbl + 8, b);
+    var out = alloc(8);
+    msh_mix(&tbl, 2, out, 4, 48000, 1);
+    assert_eq(at(out, 0), 3, "two halves of 3 make 3");
+
+    # A gain past the ceiling is the ceiling (16x), a negative one is silence.
+    a = flat_stream(48000, 1, 4, 100);
+    msh_stream_set_gain(a, 1 << 60);
+    store64(&tbl, a);
+    msh_mix(&tbl, 1, out, 4, 48000, 1);
+    assert_eq(at(out, 0), 1600, "a gain over the ceiling is held at 16x");
+    a = flat_stream(48000, 1, 4, 100);
+    msh_stream_set_gain(a, 0 - 256);
+    store64(&tbl, a);
+    msh_mix(&tbl, 1, out, 4, 48000, 1);
+    assert_eq(at(out, 0), 0, "a negative gain is silence");
+    return 0;
+}
+
+# One stream at unity gain comes out as it went in, whatever the block size: the mixer
+# works in rounds, and no frame may be lost or repeated where two rounds meet.
+fn round_trip(frames, ch): i64 {
+    var s = msh_stream_new(48000, ch);
+    var buf = alloc(frames * ch * 2);
+    var i = 0;
+    while (i < frames * ch) { put(buf, i, i * 5 - 6000); i = i + 1; }
+    msh_stream_write(s, buf, frames);
+    var out = alloc(frames * ch * 2 + 2);
+    put(out, frames * ch, 4242);                     # one sample past the block
+    var tbl: i64[1];
+    store64(&tbl, s);
+    if (msh_mix(&tbl, 1, out, frames, 48000, ch) != MISHRAN_OK) { return 0 - 1; }
+    if (at(out, frames * ch) != 4242) { return 0 - 2; }
+    var bad = 0;
+    i = 0;
+    while (i < frames * ch) { if (at(out, i) != i * 5 - 6000) { bad = bad + 1; } i = i + 1; }
+    return bad;
+}
+
+fn test_rounds(): i64 {
+    test_group("blocks longer than one round");
+    assert_eq(round_trip(1024, 2), 0, "the pump's own block, 1024 stereo frames");
+    assert_eq(round_trip(256, 2), 0, "exactly one round");
+    assert_eq(round_trip(257, 2), 0, "one frame more than a round");
+    assert_eq(round_trip(1023, 1), 0, "mono, an uneven length");
+    assert_eq(round_trip(1, 1), 0, "a single frame");
+    return 0;
+}
+
+fn test_widths(): i64 {
+    test_group("channel widths");
+    var tbl: i64[2];
+    var out = alloc(64);
+    var i = 0;
+
+    # Stereo into four channels: 1 and 2 carry it, 3 and 4 stay silent.
+    var s = msh_stream_new(48000, 2);
+    var buf = alloc(16);
+    while (i < 4) { put(buf, i * 2, 111); put(buf, i * 2 + 1, 222); i = i + 1; }
+    msh_stream_write(s, buf, 4);
+    store64(&tbl, s);
+    i = 0;
+    while (i < 16) { put(out, i, 9999); i = i + 1; }
+    assert_eq(msh_mix(&tbl, 1, out, 4, 48000, 4), MISHRAN_OK, "a four channel sink");
+    var bad = 0;
+    i = 0;
+    while (i < 4) {
+        if (at(out, i * 4) != 111) { bad = bad + 1; }
+        if (at(out, i * 4 + 1) != 222) { bad = bad + 1; }
+        if (at(out, i * 4 + 2) != 0) { bad = bad + 1; }
+        if (at(out, i * 4 + 3) != 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "stereo fills its own two channels and leaves the others silent");
+
+    # Stereo into one channel: skipped whole, and left in its ring.
+    s = flat_stream(48000, 2, 4, 500);
+    store64(&tbl, s);
+    store64(&tbl + 8, flat_stream(48000, 1, 4, 70));
+    msh_mix(&tbl, 2, out, 4, 48000, 1);
+    assert_eq(differ(out, 4, 70), 0, "a stream wider than the sink adds nothing");
+    assert_eq(msh_stream_avail(s), 8, "and keeps its samples");
+
+    assert_eq(msh_mix(&tbl, 2, out, 4, 48000, 0), MISHRAN_ERR_FORMAT, "no channels at all is refused");
+    var scratch = alloc(4096);
+    assert_eq(msh_mix_ws(&tbl, 0, scratch, 1, 48000, 0, scratch, 0, 0), MISHRAN_ERR_FORMAT,
+      "with a scratch buffer too");
+    assert_eq(msh_mix_ws(&tbl, 0, scratch, 1, 48000, 512, scratch, 0, 0), MISHRAN_OK, "512 channels fit");
+    assert_eq(msh_mix_ws(&tbl, 0, scratch, 1, 48000, 513, scratch, 0, 0), MISHRAN_ERR_FORMAT, "513 do not");
+    assert_eq(msh_mix_ws(&tbl, 2, out, 4, 48000, 1, 0, 0, 0), MISHRAN_ERR_OOM, "a missing scratch buffer is reported");
+
+    # An empty table and an empty slot are silence, over whatever the buffer held.
+    i = 0;
+    while (i < 8) { put(out, i, 9999); i = i + 1; }
+    store64(&tbl, 0);
+    msh_mix(&tbl, 1, out, 4, 48000, 2);
+    assert_eq(differ(out, 8, 0), 0, "an empty slot mixes to silence");
+    return 0;
+}
+
+# Convert a straight line (frame f has the value f * slope on channel 0 and the negative
+# of it on channel 1) from `rate` to `to`, reading in blocks of `block` frames. Returns the
+# number of output frames, or minus the number of the first wrong one, minus 1.
+#
+# The ring starts `skew` frames before its end, so the line runs across the wrap.
+fn line(rate, to, ch, frames, slope, block, skew): i64 {
+    var s = msh_stream_new(rate, ch);
+    if (skew > 0) {
+        store64(s + 48, msh_stream_cap(s) - skew * ch);
+        store64(s + 56, msh_stream_cap(s) - skew * ch);
+    }
+    var buf = alloc(frames * ch * 2);
+    var f = 0;
+    while (f < frames) {
+        put(buf, f * ch, f * slope);
+        if (ch == 2) { put(buf, f * 2 + 1, 0 - f * slope); }
+        f = f + 1;
+    }
+    if (msh_stream_write(s, buf, frames) != frames) { return 0 - 999999; }
+    var out = alloc(block * ch * 2);
+    var n = 0;
+    var got = block;
+    while (got == block) {
+        got = msh_stream_read_rate(s, out, block, block * ch, to);
+        f = 0;
+        while (f < got) {
+            # Where this frame lies on the line. Past the last source frame the line stops
+            # and the value is held.
+            var want = (n * rate * slope) / to;
+            var last = (frames - 1) * slope;
+            if (want > last) { want = last; }
+            if (at(out, f * ch) != want) { return 0 - n - 1; }
+            if (ch == 2) { if (at(out, f * 2 + 1) != 0 - want) { return 0 - n - 1; } }
+            n = n + 1;
+            f = f + 1;
+        }
+    }
+    if (msh_stream_avail(s) != 0) { return 0 - 888888; }
+    return n;
+}
+
+fn test_resample(): i64 {
+    test_group("a stream at another rate, cut into blocks");
+    # 4410 frames at 44.1 kHz are a tenth of a second, which is 4800 frames at 48 kHz.
+    assert_eq(line(44100, 48000, 1, 4410, 7, 1024, 0), 4800, "44.1 to 48 kHz in the pump's blocks");
+    assert_eq(line(44100, 48000, 2, 4410, 7, 1024, 100), 4800, "stereo, across the end of the ring");
+    assert_eq(line(44100, 48000, 1, 4410, 7, 1, 3), 4800, "one frame at a time");
+    assert_eq(line(44100, 48000, 2, 4410, 7, 333, 1), 4800, "blocks of 333");
+    assert_eq(line(8000, 48000, 1, 800, 40, 1024, 10), 4800, "8 to 48 kHz");
+    assert_eq(line(96000, 48000, 2, 9600, 3, 1024, 1000), 4800, "96 to 48 kHz");
+    assert_eq(line(192000, 44100, 1, 15360, 2, 256, 77), 3528, "192 to 44.1 kHz");
+    assert_eq(line(48000, 48000, 2, 4096, 7, 1000, 5), 4096, "equal rates, a plain copy");
+    return 0;
+}
+
+# A producer that is always just behind: 5 frames at a time, at twice the sink's rate.
+# Every other source frame is played, and the count must stay right across the writes.
+fn test_starved(): i64 {
+    test_group("a stream that runs dry between writes");
+    var s = msh_stream_new(96000, 1);
+    var buf = alloc(16);
+    var out = alloc(64);
+    var next = 0;                 # source frames written
+    var played = 0;               # frames produced
+    var bad = 0;
+    var w = 0;
+    while (w < 40) {
+        var i = 0;
+        while (i < 5) { put(buf, i, next); next = next + 1; i = i + 1; }
+        msh_stream_write(s, buf, 5);
+        var got = msh_stream_read_rate(s, out, 32, 32, 48000);
+        i = 0;
+        while (i < got) { if (at(out, i) != played * 2) { bad = bad + 1; } played = played + 1; i = i + 1; }
+        w = w + 1;
+    }
+    assert_eq(played, 100, "200 source frames make 100");
+    assert_eq(bad, 0, "and they are the even ones");
+    return 0;
+}
+
+fn test_limits(): i64 {
+    test_group("what a read may write");
+    var s = flat_stream(24000, 2, 100, 9);
+    var out = alloc(64);
+    var i = 0;
+    while (i < 32) { put(out, i, 4242); i = i + 1; }
+    assert_eq(msh_stream_read_rate(s, out, 1000, 11, 48000), 5, "11 samples hold 5 stereo frames");
+    assert_eq(differ(out, 10, 9), 0, "which are written");
+    assert_eq(at(out, 10), 4242, "and nothing after them");
+    assert_eq(msh_stream_read_rate(s, out, 3, 32, 48000), 3, "fewer frames than fit");
+    var held = msh_stream_avail(s);
+    assert_eq(msh_stream_read_rate(s, out, 3, 32, 0), 0, "a rate of 0 reads nothing");
+    assert_eq(msh_stream_avail(s), held, "and takes nothing");
+    store64(s + 16, 0);
+    assert_eq(msh_stream_read_rate(s, out, 3, 32, 48000), 0, "nor does a stream without one");
+    s = msh_stream_new(24000, 0);
+    assert_eq(msh_stream_read_rate(s, out, 3, 32, 48000), 0, "nor one without channels");
+    return 0;
+}
+
+# The router's own tick, over and over: a 44.1 kHz stream that never runs dry has no gap
+# anywhere, and ten ticks take 10 * 1024 * 44100 / 48000 = 9408 source frames.
+fn test_ticks(): i64 {
+    test_group("ten ticks of a 44.1 kHz stream");
+    var r = msh_router_new();
+    var s = msh_stream_new(44100, 2);
+    msh_router_add(r, s);
+    var buf = alloc(1024 * 4);
+    var i = 0;
+    while (i < 2048) { put(buf, i, 1000); i = i + 1; }
+    var fed = 0;
+    while (fed < 14) { msh_stream_write(s, buf, 1024); fed = fed + 1; }
+    var bad = 0;
+    var t = 0;
+    while (t < 10) {
+        assert_eq(msh_router_mixtick(r), MISHRAN_OK, "the tick mixes");
+        bad = bad + differ(load64(r + 56), 2048, 1000);
+        t = t + 1;
+    }
+    assert_eq(bad, 0, "no silent frame between two ticks");
+    assert_eq(14 * 1024 - msh_stream_avail(s) / 2, 9408, "and the pitch is right");
+    return 0;
+}
+
+# How many of the 1024 output frames differ between a stream holding `n` frames of a ramp
+# and one holding plenty, after `skip` output frames were read from both.
+fn short_of(rate, skip, n): i64 {
+    var src = alloc(8192 * 2);
+    var i = 0;
+    while (i < 8192) { store16(src + i * 2, i * 3); i = i + 1; }
+    var a = msh_stream_new(rate, 1);
+    var b = msh_stream_new(rate, 1);
+    msh_stream_write(a, src, 8192);
+    msh_stream_write(b, src, 8192);
+    var x = alloc(2048);
+    var y = alloc(2048);
+    if (skip > 0) { msh_stream_read_rate(a, x, skip, skip, 48000); msh_stream_read_rate(b, x, skip, skip, 48000); }
+    var need = _msh_stream_need(b, 1024, 48000);
+    var extra = msh_stream_avail(b) - need - n;
+    # Take the newest frames of b away again, so that exactly need + n are left.
+    store64(b + 48, load64(b + 48) - extra);
+    msh_stream_read_rate(a, x, 1024, 1024, 48000);
+    memset(y, 0, 2048);
+    msh_stream_read_rate(b, y, 1024, 1024, 48000);
+    var bad = 0;
+    i = 0;
+    while (i < 1024) { if (load16(x + i * 2) != load16(y + i * 2)) { bad = bad + 1; } i = i + 1; }
+    return bad;
+}
+
+fn test_need(): i64 {
+    test_group("how much a block takes");
+    assert_eq(short_of(48000, 0, 0), 0, "48 kHz, exactly enough");
+    assert_eq(short_of(48000, 0, 0 - 1), 1, "one frame short is one frame missing");
+    assert_eq(short_of(44100, 0, 0), 0, "44.1 kHz");
+    assert_eq(short_of(44100, 0, 0 - 1), 1, "one short, and the last frame is held");
+    assert_eq(short_of(44100, 100, 0), 0, "44.1 kHz from the middle of a frame");
+    assert_eq(short_of(44100, 100, 0 - 1), 1, "one short there");
+    assert_eq(short_of(96000, 7, 0), 0, "96 kHz");
+    assert_eq(short_of(8000, 5, 0), 0, "8 kHz");
+    assert_eq(short_of(8000, 5, 0 - 1) > 0, 1, "one short");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_sum();
+    test_gain();
+    test_rounds();
+    test_widths();
+    test_resample();
+    test_starved();
+    test_limits();
+    test_ticks();
+    test_need();
+    if (assert_summary() > 0) { return 1; }
+    return 0;
+}
+
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

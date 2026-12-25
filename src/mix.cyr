@@ -1,12 +1,11 @@
 # @public — mishran the mixing kernel.
 # mix.cyr — sum many per-app streams into a single output frame buffer
-# (fan-in), plus a resample stub. This is where the "many streams → one
+# (fan-in), with linear resampling. This is where the "many streams → one
 # writer" fan-in actually happens numerically.
 #
-# msh_mix sums the S16 samples of `n` streams frame-by-frame into `out`
-# with a hard clamp to the S16 range so a loud overlap doesn't wrap, each
-# stream scaled by its per-stream Q8 gain first. A REAL (if simple) mixer
-# body — per-stream gain now; no dither, no soft-knee yet.
+# msh_mix sums the S16 samples of `n` streams frame-by-frame, each stream
+# scaled by its per-stream Q8 gain, and clamps the finished sum to the S16
+# range so a loud overlap doesn't wrap. No dither, no soft-knee.
 
 # S16 sample bounds. Cyrius enum members must be plain numbers (no unary
 # minus), so the minimum is expressed as `0 - 32768` inside the clamp.
@@ -20,6 +19,10 @@ enum MshS16 {
     # range; 4096 is +24 dB, far past any legitimate use.
     MSH_MAX_GAIN_Q8 = 4096;
 }
+
+# Samples summed in one round of msh_mix_ws. The sums are 64-bit words on the stack, so
+# this is 4 KB of it; a longer block is mixed in several rounds.
+const MSH_MIX_ROUND = 512;
 
 # Clamp an accumulated i64 sample into the signed-16-bit range.
 fn msh_clamp_s16(v): i64 {
@@ -42,8 +45,12 @@ fn msh_sext_s16(u): i64 {
 # frame o samples source position o*in_rate/out_rate, interpolating between the
 # two nearest source frames. Returns the output frame count produced
 # (= src_frames*out_rate/in_rate, capped at out_cap); in_rate == out_rate is a
-# straight copy. (`in` is a Cyrius keyword, hence `src`.)
-# TODO(v0.2): polyphase / anti-alias filtering on downsample; F32 path.
+# straight copy. (`in` is a Cyrius keyword, hence `src`.) No low-pass filter runs before
+# a downsample, so content above half the output rate folds back.
+#
+# This converts ONE self-contained buffer. It keeps nothing between calls, so feeding it a
+# stream block by block drops the fraction of a frame at the end of each block. A stream
+# goes through msh_stream_read_rate, which carries that fraction over.
 fn msh_resample(src, src_frames, in_rate, out, out_cap, out_rate, ch): i64 {
     if (in_rate == 0) { return 0; }
     if (src_frames <= 0) { return 0; }
@@ -69,105 +76,174 @@ fn msh_resample(src, src_frames, in_rate, out, out_cap, out_rate, ch): i64 {
     return out_frames;
 }
 
+# Read up to `frames` frames of stream `s` into `out` (S16, the stream's own channel
+# count), converted from the stream's rate to `out_rate`, writing at most `out_cap`
+# samples. Returns the frames produced, short when the ring runs dry.
+#
+# The position between two source frames is kept in the stream, as a whole number of
+# 1/out_rate steps, so consecutive calls join without a gap and without drift: 44100
+# source frames make 48000 output frames however the calls are cut. Through 0.5.8 every
+# pump tick started again at a whole frame and rounded down twice, which lost the last
+# output frame of each 1024 for a 44.1 kHz stream and played it about 0.085 % slow.
+#
+# When the ring holds no frame after the current one, the current one is held. That is
+# what plays the last frame of a stream.
+fn msh_stream_read_rate(s, out, frames, out_cap, out_rate): i64 {
+    var in_rate = load64(s + 16);
+    if (in_rate == out_rate) { return msh_stream_read_cap(s, out, frames, out_cap); }
+    var ch = load64(s + 24);
+    if (ch < 1) { return 0; }
+    if (in_rate < 1) { return 0; }
+    if (out_rate < 1) { return 0; }
+    var most = out_cap / ch;
+    if (most > frames) { most = frames; }
+    var ring = load64(s + 32);
+    var cap = load64(s + 40);
+    var tail = load64(s + 56);
+    var phase = load64(s + 72);
+    var have = msh_stream_avail(s) / ch;    # whole frames in the ring, from `tail` on
+    var o = 0;
+    while (1 == 1) {
+        # Step past the source frames that now lie behind the output position. A step the
+        # ring cannot take yet stays in `phase` and is taken when the next frame arrives.
+        while (phase >= out_rate) {
+            if (have < 1) { break; }
+            phase = phase - out_rate;
+            have = have - 1;
+            tail = tail + ch;
+            if (tail >= cap) { tail = tail - cap; }
+        }
+        if (o >= most) { break; }
+        if (have < 1) { break; }
+        var after = tail;
+        if (have > 1) {
+            after = tail + ch;
+            if (after >= cap) { after = after - cap; }
+        }
+        var c = 0;
+        while (c < ch) {
+            var s0 = msh_sext_s16(load16(ring + (tail + c) * 2));
+            var s1 = msh_sext_s16(load16(ring + (after + c) * 2));
+            # Between s0 and s1, so always in S16 range. The divide stays: multiplying by
+            # an exact reciprocal of out_rate instead was no faster on x86-64.
+            store16(out + (o * ch + c) * 2, s0 + ((s1 - s0) * phase) / out_rate);
+            c = c + 1;
+        }
+        phase = phase + in_rate;
+        o = o + 1;
+    }
+    store64(s + 56, tail);
+    store64(s + 72, phase);
+    return o;
+}
+
+# How many frames the ring must hold for msh_stream_read_rate to give `frames` frames as
+# good as with a full ring. Between two rates that includes the source frame AFTER the
+# last position, or the last output frame is held instead of interpolated.
+fn _msh_stream_need(s, frames, out_rate): i64 {
+    var in_rate = load64(s + 16);
+    if (in_rate == out_rate) { return frames; }
+    return (load64(s + 72) + (frames - 1) * in_rate) / out_rate + 2;
+}
+
+# Is this stream late for a block of `frames` frames? It is when it has begun one or was
+# heard in the last one, and cannot fill this one. A stream that has been silent for a
+# whole block is not late but paused.
+fn _msh_stream_late(s, frames, out_rate): i64 {
+    var have = msh_stream_avail(s);
+    if (have >= _msh_stream_need(s, frames, out_rate) * msh_stream_channels(s)) { return 0; }
+    if (have > 0) { return 1; }
+    return load64(s + 80);
+}
+
+# Add up to `frames` frames of one stream to the running sums in `acc` (one i64 per
+# output sample, `sink_ch` per frame). The sums hold sample * Q8 gain; msh_mix_ws divides
+# once, after the last stream. `scratch` takes the stream's own frames on the way.
+#
+# A stream the sink cannot represent adds nothing. There is no down-mix path, so a stream
+# WIDER than the sink is skipped rather than read into a buffer sized for the sink. The
+# server refuses such a HELLO, so this is defence in depth.
+fn _msh_mix_add(s, acc, frames, sink_rate, sink_ch, scratch): i64 {
+    var sch = msh_stream_channels(s);
+    if (sch > sink_ch) { return 0; }
+    var g = msh_stream_gain(s);              # Q8 per-stream volume (256 = unity)
+    if (g < 0) { g = 0; }
+    if (g > MSH_MAX_GAIN_Q8) { g = MSH_MAX_GAIN_Q8; }
+    var got = msh_stream_read_rate(s, scratch, frames, frames * sch, sink_rate);
+    # A mono stream is broadcast to every output channel. Any other maps channel for
+    # channel, and output channels past its own width get nothing from it. Broadcasting is
+    # why a mono client is ACCEPTED rather than refused: jalwa defaults to channels=1
+    # whenever a file carries no channel count.
+    var width = sink_ch;
+    if (sch > 1) { width = sch; }
+    var o = 0;
+    while (o < got) {
+        var c = 0;
+        while (c < width) {
+            var sc = c;
+            if (sch == 1) { sc = 0; }
+            var at = acc + (o * sink_ch + c) * 8;
+            store64(at, load64(at) + msh_sext_s16(load16(scratch + (o * sch + sc) * 2)) * g);
+            c = c + 1;
+        }
+        o = o + 1;
+    }
+    return got;
+}
+
 # Mix `n` streams into `out` for `frames` interleaved frames at `sink_rate`.
 #   streams   — ptr to an array of n MshStream ptrs (8 bytes each)
-#   out       — S16 output buffer, frames*channels samples
+#   out       — S16 output buffer, frames * sink_ch samples
 #   frames    — frame count to produce (at the sink rate)
 #   sink_rate — the router output rate; a stream at a different rate is
-#               linear-resampled to it via msh_resample before summing.
+#               linear-resampled to it (msh_stream_read_rate) before summing.
 #   sink_ch   — the OUTPUT channel count. This is a property of the SINK and the
 #               caller already knows it; msh_mix must never infer it.
+#   scratch   — a buffer of frames * sink_ch S16 samples, overwritten
+#   inbuf, inbuf_frames — not read since 0.6.0: the resampler reads the stream's ring
+#               directly. They stay so the signature does; pass 0.
 #
-# ⚠ SIGNATURE CHANGED IN 0.5.6 (added sink_ch). Before this, msh_mix took the mix
-# width from stream slot 0's client-supplied channel count while msh_router_pump had
-# already sized mixbuf from the SINK's. The two disagreed in both directions:
-#   - slot-0 NARROWER than the sink (a mono client, which jalwa produces by default):
-#     total was half of mixbuf, so the mixer wrote only the first half of every block
-#     and the DAC played whatever was in the second half — uninitialised heap.
-#   - slot-0 WIDER than another stream's: msh_stream_read writes at the STREAM's own
-#     width into a scratch sized from slot 0's, overrunning it by that ratio.
-# Each stream is scaled by its per-stream Q8 gain, up-mixed to the sink width if
-# narrower, summed, and clamped. A stream that cannot be read contributes silence
-# rather than failing the mixdown. Returns MISHRAN_OK, or MISHRAN_ERR_* only for a
-# fault of the MIX ITSELF (bad sink width, scratch OOM) — never for one stream.
+# Each stream is scaled by its Q8 gain, up-mixed to the sink width if narrower, and
+# added to a 64-bit sum. The clamp to S16 comes once, after the last stream. Through
+# 0.5.8 it came after every stream, so three streams at 20000, 20000 and -25000 gave
+# 7767 instead of 15000, and the answer depended on the order the apps had connected in.
+#
+# A stream that has nothing to give adds silence and never fails the mixdown. Returns
+# MISHRAN_OK, or MISHRAN_ERR_* only for a fault of the MIX ITSELF (a sink width below 1
+# or above MSH_MIX_ROUND, no scratch buffer).
 fn msh_mix_ws(streams, n, out, frames, sink_rate, sink_ch, scratch, inbuf, inbuf_frames): i64 {
     if (sink_ch < 1) { return MISHRAN_ERR_FORMAT; }
+    if (sink_ch > MSH_MIX_ROUND) { return MISHRAN_ERR_FORMAT; }
     if (frames < 1)  { return MISHRAN_OK; }
     if (scratch == 0) { return MISHRAN_ERR_OOM; }
-    var total = frames * sink_ch;
 
-    # Zero the accumulator (out doubles as the running sum in S16 space).
-    var i = 0;
-    while (i < total) {
-        store16(out + i * 2, 0);
-        i = i + 1;
-    }
+    var acc: i64[MSH_MIX_ROUND];
+    var step = MSH_MIX_ROUND / sink_ch;      # whole frames per round
+    var done = 0;
+    while (done < frames) {
+        var round = frames - done;
+        if (round > step) { round = step; }
+        var total = round * sink_ch;
+        var i = 0;
+        while (i < total) { store64(&acc + i * 8, 0); i = i + 1; }
 
-    var si = 0;
-    while (si < n) {
-        var s = load64(streams + si * 8);
-        if (s != 0) {
-            var sch = msh_stream_channels(s);
-            # A stream WIDER than the sink cannot be represented in a buffer sized at
-            # the sink width, and mishran has no down-mix path — skip it rather than
-            # read it into a buffer sized for a narrower stride. The server refuses
-            # such a HELLO, so this is unreachable defence in depth.
-            if (sch >= 1) {
-                if (sch <= sink_ch) {
-                    var g = msh_stream_gain(s);              # Q8 per-stream volume (256 = unity)
-                    if (g < 0)         { g = 0; }
-                    if (g > MSH_MAX_GAIN_Q8) { g = MSH_MAX_GAIN_Q8; }
-                    var srate = msh_stream_rate(s);
-                    var got_frames = 0;
-                    var scap = frames * sch;                 # samples this stream may write
-                    if (srate == sink_rate) {
-                        got_frames = msh_stream_read_cap(s, scratch, frames, scap);
-                    } else {
-                        # Pull the source frames that map to `frames` output frames, then
-                        # linear-resample them up/down to the sink rate into scratch.
-                        var in_frames = (frames * srate) / sink_rate;
-                        if (in_frames < 1) { in_frames = 1; }
-                        # Never exceed the workspace the caller sized. inbuf_frames is the
-                        # worst case over the whole legal rate band (see msh_router_new), so
-                        # a clamp here should be unreachable — but a stream whose rate was
-                        # set by some path other than a validated HELLO must truncate, not
-                        # overrun. A per-stream shortfall costs that stream some frames this
-                        # tick; it never corrupts the workspace.
-                        if (in_frames > inbuf_frames) { in_frames = inbuf_frames; }
-                        # A per-stream failure must NOT abort the whole mixdown: before 0.5.6
-                        # an alloc failure here returned MISHRAN_ERR_OOM out of msh_mix, which
-                        # made the pump discard the block — so ONE stream's bad luck silenced
-                        # EVERY app. Skip this stream; the others still play.
-                        if (inbuf != 0) { if (in_frames >= 1) {
-                                var pulled = msh_stream_read_cap(s, inbuf, in_frames, in_frames * sch);
-                                got_frames = msh_resample(inbuf, pulled, srate, scratch, frames, sink_rate, sch);
-                            } }
-                    }
-                    # Accumulate at the SINK width, up-mixing a narrower stream. A mono
-                    # stream is broadcast to every output channel (source channel 0 for
-                    # all of them); an equal-width stream maps channel-for-channel. This
-                    # is why a mono client is ACCEPTED rather than refused: jalwa defaults
-                    # to channels=1 whenever a file carries no channel count, so refusing
-                    # mono would break the primary consumer.
-                    var o = 0;
-                    while (o < got_frames) {
-                        var c = 0;
-                        while (c < sink_ch) {
-                            var sc = c;
-                            if (sch == 1) { sc = 0; }
-                            var oidx = o * sink_ch + c;
-                            var sidx = o * sch + sc;
-                            var acc = msh_sext_s16(load16(out + oidx * 2));
-                            acc = acc + (msh_sext_s16(load16(scratch + sidx * 2)) * g) / 256;
-                            store16(out + oidx * 2, msh_clamp_s16(acc));
-                            c = c + 1;
-                        }
-                        o = o + 1;
-                    }
-                }
+        var si = 0;
+        while (si < n) {
+            var s = load64(streams + si * 8);
+            if (s != 0) {
+                if (done == 0) { store64(s + 80, msh_stream_avail(s) > 0); }
+                _msh_mix_add(s, &acc, round, sink_rate, sink_ch, scratch);
             }
+            si = si + 1;
         }
-        si = si + 1;
+
+        var dst = out + done * sink_ch * 2;
+        i = 0;
+        while (i < total) {
+            store16(dst + i * 2, msh_clamp_s16(load64(&acc + i * 8) / 256));
+            i = i + 1;
+        }
+        done = done + round;
     }
     return MISHRAN_OK;
 }
@@ -181,12 +257,7 @@ fn msh_mix(streams, n, out, frames, sink_rate, sink_ch): i64 {
     if (frames < 1)  { return MISHRAN_OK; }
     var scratch = alloc(frames * sink_ch * 2);
     if (scratch == 0) { return MISHRAN_ERR_OOM; }
-    # Worst-case resample pull across the legal rate band, same bound msh_router_new uses.
-    var inf = (frames * MSH_MAX_RATE) / sink_rate;
-    if (inf < 1) { inf = 1; }
-    var inbuf = alloc(inf * sink_ch * 2);
-    if (inbuf == 0) { return MISHRAN_ERR_OOM; }
-    return msh_mix_ws(streams, n, out, frames, sink_rate, sink_ch, scratch, inbuf, inf);
+    return msh_mix_ws(streams, n, out, frames, sink_rate, sink_ch, scratch, 0, 0);
 }
 
 # Scale `count` interleaved S16 samples in `buf` by a Q8 gain (256 = unity,

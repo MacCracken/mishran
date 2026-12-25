@@ -25,6 +25,7 @@ enum MshOp {
     MSH_ERR       = 6;   # S->C: args [code]           — protocol error
     MSH_WRITE_SHM = 7;   # C->S: args [nframes, buf_id] — PCM out-of-band in shm buffer buf_id
     MSH_ACK       = 8;   # S->C: args [buf_id]         — buffer consumed; client may reuse it
+    MSH_DRAIN     = 9;   # C->S: no args               — answer MSH_ACK [0] once my stream has played out
 }
 
 # A message: kind (+0), argc (+8), up to MSH_MAX_ARGS args (+16..). 48 bytes.

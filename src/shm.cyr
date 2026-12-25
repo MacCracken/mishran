@@ -4,12 +4,9 @@
 # wire and into a buffer owned by the kernel/OS and keyed by an integer id: the
 # client writes rendered frames into the buffer, sends a tiny MSH_WRITE_SHM
 # control message carrying the id (NOT the samples), and the server reads them
-# back out. This sidesteps the agnos single-CPU two-proc TCP flow-control window
-# (the loopback recv ring is ~2 KB, but a useful audio block is many KB) with a
-# single kernel/OS copy each way — negligible vs the block, and it lifts the old
-# 256-frame per-write ceiling the inline-TCP path needed to stay under the window.
-# See agnosticos/docs/development/planning/blocking-syscall-concurrency.md
-# ("Shared-memory PCM transport for mishran").
+# back out. A useful audio block is many KB, and the agnos loopback receive ring
+# is about 2 KB, so sending the samples inline would take several rounds of the
+# socket's flow control per block.
 #
 # COPY-based (not shared-page-mapped) on purpose — the buffer is OWNED by the
 # kernel/OS, never mapped into a process's own arena, so a client that exits right
@@ -46,15 +43,16 @@ fn msh_shm_create(size): i64 {
     return sys_shm_create(size);           # shm_create#71 -> kernel buffer id (>=1) / -1
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    var pid = syscall(39);                 # getpid — per-proc uniqueness seed
+    var pid = sys_getpid();                # per-proc uniqueness seed
     _msh_shm_counter = _msh_shm_counter + 1;
     var id = pid * 100000 + _msh_shm_counter;
     var path[48];
     msh_shm_path(id, &path);
     var fd = sys_open(&path, 577, 384);    # O_WRONLY|O_CREAT|O_TRUNC (1|64|512), mode 0600
     if (fd < 0) { return 0 - 1; }
-    syscall(77, fd, size);                 # ftruncate to size (pre-size)
+    var sized = sys_ftruncate(fd, size);   # pre-size
     sys_close(fd);
+    if (sized < 0) { sys_unlink(&path); return 0 - 1; }
     return id;
     #endif
 }
@@ -101,7 +99,8 @@ fn msh_shm_read(buf_id, dst, size): i64 {
     #endif
 }
 
-# Destroy the buffer (client owner). Returns 0 / -1.
+# Destroy the buffer. Returns 0, or a negative error: on agnos only the process that
+# created a buffer may free it, and the kernel frees a dead process's buffers itself.
 fn msh_shm_free(buf_id): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return sys_shm_free(buf_id);           # shm_free#74
@@ -109,6 +108,6 @@ fn msh_shm_free(buf_id): i64 {
     #ifndef CYRIUS_TARGET_AGNOS
     var path[48];
     msh_shm_path(buf_id, &path);
-    return syscall(87, &path);             # unlink
+    return sys_unlink(&path);
     #endif
 }

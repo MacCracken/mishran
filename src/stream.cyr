@@ -12,10 +12,9 @@
 # Accepted stream geometry. A HELLO outside these bounds is REFUSED rather than
 # turned into a stream, because every one of these values is attacker-controlled and
 # each one sizes a buffer or drives a loop downstream:
-#   rate     — msh_mix computes in_frames = (frames * rate) / sink_rate to size the
-#              resample pull. An unbounded rate makes that product enormous; the band
-#              is also what lets the router pre-size ONE resample buffer at startup
-#              instead of allocating per tick (see msh_router_new).
+#   rate     — the resampler steps through (rate / sink_rate) source frames for every
+#              output frame, so an unbounded rate would let one client make a pump tick
+#              walk its whole ring.
 #   channels — msh_stream_new sizes the ring as 16384 * ch samples, and msh_stream_read
 #              writes frames * ch samples into a buffer the mixer sized. A negative ch
 #              made alloc() return 0 and the following msh_router_add SIGSEGV.
@@ -35,11 +34,11 @@ enum MshFormatBounds {
 # ----------------------------------------------------------------
 enum MshFormat {
     MSH_FMT_S16 = 0;   # signed 16-bit little-endian PCM (2 bytes/sample)
-    MSH_FMT_F32 = 1;   # 32-bit float PCM (4 bytes/sample) — TODO(v0.2)
+    MSH_FMT_F32 = 1;   # 32-bit float PCM (4 bytes/sample) — a name only: nothing reads it yet
 }
 
 # ----------------------------------------------------------------
-# MshStream struct layout (72 bytes):
+# MshStream struct layout (88 bytes):
 #   +0:  id           — stream id (assigned by the router)
 #   +8:  format       — MshFormat tag
 #   +16: sample_rate  — frames per second (e.g. 48000)
@@ -49,6 +48,13 @@ enum MshFormat {
 #   +48: head         — write cursor (samples, mod cap)
 #   +56: tail         — read cursor  (samples, mod cap)
 #   +64: gain         — per-stream volume, Q8 fixed-point (256 = unity, 0 = mute)
+#   +72: phase        — how far the next output frame lies past the frame at `tail`,
+#                       in source frames times the sink rate (msh_stream_read_rate)
+#   +80: playing      — 1 = it had a sample for the last block that was mixed
+#
+# The struct and the ring come from the freelist allocator, so a stream can be given
+# back: msh_stream_release. A stream belongs to whoever made it. msh_router_remove only
+# takes it out of the router's table.
 # ----------------------------------------------------------------
 
 # Bytes-per-sample for a format. Returns 0 for an unknown tag.
@@ -58,10 +64,10 @@ fn msh_format_bytes(fmt): i64 {
     return 0;
 }
 
-# Allocate a new S16 stream with a ring sized for `ring_frames` frames.
-# Returns a MshStream ptr, or 0 on allocation failure.
+# Allocate a new S16 stream with a ring of 16384 frames. Returns a MshStream ptr, or 0
+# on allocation failure. Give it back with msh_stream_release.
 fn msh_stream_new(rate, ch): i64 {
-    var s = alloc(72);
+    var s = fl_alloc(88);
     if (s == 0) { return 0; }
     store64(s + 0, 0);              # id — router assigns on add
     store64(s + 8, MSH_FMT_S16);
@@ -73,14 +79,27 @@ fn msh_stream_new(rate, ch): i64 {
     # on the ring being strictly larger than a single write.
     var cap = 16384 * ch;
     if (cap == 0) { cap = 16384; }
-    var ring = alloc(cap * 2);
-    if (ring == 0) { return 0; }
+    var ring = fl_alloc(cap * 2);
+    if (ring == 0) { fl_free(s); return 0; }
     store64(s + 32, ring);
     store64(s + 40, cap);
     store64(s + 48, 0);            # head
     store64(s + 56, 0);            # tail
     store64(s + 64, 256);          # gain — Q8 unity (256 = 1.0)
+    store64(s + 72, 0);            # phase
+    store64(s + 80, 0);            # playing
     return s;
+}
+
+# Give a stream and its ring back to the allocator. The caller must have taken it out of
+# every router first (msh_router_remove): the pump reads each registered stream on every
+# tick. 0 is accepted and ignored. Not to be confused with msh_stream_free, which counts
+# the free space in the ring. Returns 0.
+fn msh_stream_release(s): i64 {
+    if (s == 0) { return 0; }
+    fl_free(load64(s + 32));
+    fl_free(s);
+    return 0;
 }
 
 # Accessors.
@@ -119,30 +138,30 @@ fn msh_stream_free(s): i64 {
 }
 
 # Write `frames` interleaved frames from `buf` (S16 samples) into the ring.
-# Returns the number of frames actually written (may be short on overrun).
-# TODO(v0.2): format conversion (F32→S16), proper overrun policy / drop-oldest.
+# Returns the number of frames written, which is short when the ring fills up: the frames
+# that did not fit are the caller's to keep or drop.
+#
+# Only whole frames go in. Through 0.5.8 the copy stopped at the first full SAMPLE slot,
+# and one slot always stays empty, so an overfull stereo ring ended on half a frame and
+# the frames written after it had left and right swapped, until the ring next ran empty.
 fn msh_stream_write(s, buf, frames): i64 {
     var ch = load64(s + 24);
+    if (ch < 1) { return 0; }
     var ring = load64(s + 32);
     var cap = load64(s + 40);
     var head = load64(s + 48);
-    var tail = load64(s + 56);
-    var want = frames * ch;
+    var take = msh_stream_free(s) / ch;
+    if (take > frames) { take = frames; }
+    var want = take * ch;
     var i = 0;
     while (i < want) {
-        var next = head + 1;
-        if (next == cap) { next = 0; }
-        if (next == tail) {
-            # Ring full — stop (overrun). Return frames written so far.
-            store64(s + 48, head);
-            return i / ch;
-        }
         store16(ring + head * 2, load16(buf + i * 2));
-        head = next;
+        head = head + 1;
+        if (head == cap) { head = 0; }
         i = i + 1;
     }
     store64(s + 48, head);
-    return frames;
+    return take;
 }
 
 # Read up to `frames` interleaved frames from the ring into `out` (S16), writing

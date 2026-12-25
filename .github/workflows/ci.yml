@@ -22,13 +22,16 @@ jobs:
         # The cyrius.cyml `[package].cyrius` pin is the single source of truth
         # for the toolchain version — no version is hardcoded in this YAML. Use
         # the upstream installer so the versioned ~/.cyrius/versions/<ver>/
-        # layout matches how cyrius resolves the pin.
+        # layout matches how cyrius resolves the pin. It is downloaded first and
+        # run after: piped into sh, a failed download is an empty script that
+        # succeeds, and the job stops later at `cyrius: command not found`.
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies
@@ -96,13 +99,17 @@ jobs:
         run: xxd -l 4 build/mishran-smoke | grep -q "7f45 4c46"
 
       - name: Test (RUN suites)
-        # Every programs/*_test.cyr is a self-checking RUN test: it draws/acts,
-        # asserts pixel/state, and exits non-zero on failure. Globbed so new
-        # suites are auto-picked. Native cyrius test suites (tests/tcyr/*.tcyr)
-        # run too when they land. NOTE: no test blits to /dev/fb0.
+        # Every programs/*_test.cyr is a self-checking RUN test: it acts, asserts
+        # and exits non-zero on failure. Globbed so new suites are auto-picked.
+        # The named probes are the same kind of program and need no sound card
+        # (pump_probe and mishtone do, so they are not here). The cyrius test
+        # suites are tests/tcyr/*.tcyr.
         run: |
           mkdir -p build
-          for t in programs/*_test.cyr; do
+          for t in programs/*_test.cyr \
+              programs/gain_probe.cyr programs/resample_probe.cyr \
+              programs/serve_probe.cyr programs/shm_probe.cyr \
+              programs/client_leak_probe.cyr; do
             [ -e "$t" ] || continue
             name=$(basename "$t" .cyr)
             echo "== $t =="

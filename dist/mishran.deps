@@ -3,6 +3,7 @@
 syscalls
 alloc
 string
+freelist
 vani
 fmt
 net

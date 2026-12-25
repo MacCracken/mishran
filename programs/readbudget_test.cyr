@@ -12,17 +12,17 @@
 # forever. If the budget regresses, this test hangs and the CI timeout kills it.
 include "src/lib.cyr"
 
-fn rb_say(s) { syscall(1, 1, s, strlen(s)); return 0; }
+fn rb_say(s) { sys_write(1, s, strlen(s)); return 0; }
 
 fn main(): i64 {
     var fds[16];
-    if (syscall(22, &fds) < 0) { rb_say("readbudget_test: pipe() FAILED\n"); return 1; }
+    if (sys_pipe(&fds) < 0) { rb_say("readbudget_test: pipe() FAILED\n"); return 1; }
     var rd = load32(&fds + 0);
     var wr = load32(&fds + 4);
 
     # Non-blocking read end, so a short read reports EAGAIN — the same condition a
     # non-blocking socket gives the server poll path.
-    syscall(72, rd, 4, 2048);                 # fcntl(rd, F_SETFL, O_NONBLOCK)
+    if (fd_set_nonblocking(rd) < 0) { rb_say("readbudget_test: O_NONBLOCK FAILED\n"); return 1; }
 
     # Half a header, then silence. The writer stays OPEN: EOF would be an easy exit,
     # and easy exits are not what pinned the daemon.
@@ -41,3 +41,6 @@ fn main(): i64 {
     rb_say("readbudget_test: PASS (partial message returns within budget, no spin)\n");
     return 0;
 }
+
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();
